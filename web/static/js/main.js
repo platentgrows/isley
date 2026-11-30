@@ -521,12 +521,27 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
 
         // Click handler: toggle between thumbnail and player
-        thumb.addEventListener("click", (e) => {
+        let starting = false;
+
+        async function playStream() {
             // If the player is active, ignore clicks on the thumb itself
             // (Video.js has its own controls). Only the stop button fires collapse.
-            if (activePlayers[videoId]) return;
+            if (activePlayers[videoId] || starting) return;
 
             if (!stream.url || !stream.url.endsWith('.m3u8')) return;
+
+            starting = true;
+            try {
+                await window.IsleyVideoJs.load();
+            } catch (_) {
+                starting = false;
+                uiMessages.showToast(
+                    uiMessages.t("stream_player_failed", "Could not load the video player"),
+                    "danger"
+                );
+                return;
+            }
+            starting = false;
 
             // Dispose any OTHER active player first (single-player policy)
             for (const id of Object.keys(activePlayers)) disposePlayer(id);
@@ -570,6 +585,25 @@ document.addEventListener("DOMContentLoaded", async () => {
 
             player.src({ src: stream.url, type: "application/vnd.apple.mpegurl" });
             player.ready(function () { this.play(); });
+        }
+
+        thumb.addEventListener("click", playStream);
+
+        // Start fetching Video.js as soon as the pointer or keyboard focus
+        // reaches the card, so the first click usually finds it ready.
+        const prefetch = () => { window.IsleyVideoJs.load().catch(() => {}); };
+        thumb.addEventListener("pointerenter", prefetch, { once: true });
+        thumb.addEventListener("focus", prefetch, { once: true });
+
+        thumb.tabIndex = 0;
+        thumb.setAttribute("role", "button");
+        thumb.setAttribute("aria-label", `Play ${stream.name || "stream"}`);
+        thumb.addEventListener("keydown", (e) => {
+            if (e.target !== thumb) return;
+            if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                playStream();
+            }
         });
 
         // Listen for collapse events from other cards enforcing single-player
