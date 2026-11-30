@@ -108,6 +108,39 @@ func TestPlantStatus_UpdateNoOpWhenSameStatus(t *testing.T) {
 	assert.Equal(t, 1, statusLogRowCount(t, db, fix.PlantID), "row count unchanged")
 }
 
+func TestPlantStatus_UpdateBackdatedEarlierStatusKeepsCurrentStatus(t *testing.T) {
+	t.Parallel()
+
+	db := testutil.NewTestDB(t)
+	server := testutil.NewTestServer(t, db)
+	fix := seedStatusHTTP(t, db)
+
+	var germID int
+	require.NoError(t, db.QueryRow(`SELECT id FROM plant_status WHERE status='Germinating'`).Scan(&germID))
+
+	c := server.NewClient(t)
+	// The timeline adds a missing earlier stage one hour before the current
+	// one. That row must not become the plant's newest status.
+	resp := c.APIPostJSON(t, "/plant/status", fix.APIKey, map[string]interface{}{
+		"plant_id":  fix.PlantID,
+		"status_id": germID,
+		"date":      "2026-01-14T23:00:00",
+	})
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	var got struct {
+		Updated bool `json:"updated"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
+	assert.True(t, got.Updated)
+	assert.Equal(t, 2, statusLogRowCount(t, db, fix.PlantID))
+
+	var currentStatusID int
+	require.NoError(t, db.QueryRow(`SELECT status_id FROM plant_status_log WHERE plant_id = $1 ORDER BY date DESC, id DESC LIMIT 1`, fix.PlantID).Scan(&currentStatusID))
+	assert.Equal(t, fix.VegID, currentStatusID, "the plant should still be in Veg")
+}
+
 func TestPlantStatus_UpdateRejectsMissingFields(t *testing.T) {
 	t.Parallel()
 

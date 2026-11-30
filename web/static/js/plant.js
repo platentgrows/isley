@@ -77,6 +77,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const days = stageDays[name] || 0;
         const reached = !!reachedByStatusId[sid];
         const isCurrent = idx === currentStepIndex;
+        const isPast = idx < currentStepIndex && currentStepIndex >= 0;
         const isFuture = idx > currentStepIndex && currentStepIndex >= 0;
 
         // Hide Dead from timeline unless plant is actually dead
@@ -126,13 +127,15 @@ document.addEventListener("DOMContentLoaded", () => {
         node.appendChild(lbl);
         node.appendChild(meta);
 
-        // Click handler for edit / advance
+        // Click handler for edit / add (past) / advance
         if (loggedIn) {
             node.style.cursor = "pointer";
             node.addEventListener("click", () => {
                 if (reached) {
                     const hist = reachedByStatusId[sid];
                     if (hist) openEditStatusModal(hist);
+                } else if (isPast) {
+                    addPastStatus(sid, idx);
                 } else if (isFuture) {
                     advanceToStatus(sid, name);
                 }
@@ -178,6 +181,52 @@ document.addEventListener("DOMContentLoaded", () => {
             new bootstrap.Modal(editModalEl).show();
         } catch (e) {
             console.error("Failed to open edit status modal", e);
+        }
+    }
+
+    // A stage before the current one may be missing from history (e.g. a
+    // plant that was started in Veg). Add it with a backdated timestamp so
+    // it lands before the current stage instead of replacing it as the
+    // plant's latest state.
+    async function addPastStatus(sid, idx) {
+        function entryDate(entry) {
+            return entry && IsleyTime.toDate(entry.date || entry.Date);
+        }
+
+        // Use the nearest reached stages on either side as anchors.
+        let leftDate = null;
+        for (let i = idx - 1; i >= 0 && !leftDate; i--) {
+            leftDate = entryDate(reachedByStatusId[parseInt(statusOptions[i].dataset.statusId, 10)]);
+        }
+        let rightDate = null;
+        for (let i = idx + 1; i < statusOptions.length && !rightDate; i++) {
+            rightDate = entryDate(reachedByStatusId[parseInt(statusOptions[i].dataset.statusId, 10)]);
+        }
+
+        let placeholder;
+        if (leftDate && rightDate) {
+            placeholder = new Date((leftDate.getTime() + rightDate.getTime()) / 2);
+        } else if (leftDate) {
+            placeholder = new Date(leftDate.getTime() + 60 * 60 * 1000);
+        } else if (rightDate) {
+            placeholder = new Date(rightDate.getTime() - 60 * 60 * 1000);
+        } else {
+            placeholder = new Date();
+        }
+
+        // Current status is the newest history row: never let the inserted
+        // row become it, even if the history is inconsistent.
+        const currentDate = entryDate(reachedByStatusId[currentStatusId]);
+        if (currentDate && placeholder.getTime() >= currentDate.getTime()) {
+            placeholder = new Date(currentDate.getTime() - 60 * 60 * 1000);
+        }
+
+        try {
+            await window.postStatus(plantId, sid, IsleyTime.toInput(placeholder));
+            location.reload();
+        } catch (err) {
+            console.error(err);
+            uiMessages.showToast(uiMessages.t('failed_to_create_placeholder_status', "Failed to create placeholder status"), "danger");
         }
     }
 
