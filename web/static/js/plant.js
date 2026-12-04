@@ -77,7 +77,6 @@ document.addEventListener("DOMContentLoaded", () => {
         const days = stageDays[name] || 0;
         const reached = !!reachedByStatusId[sid];
         const isCurrent = idx === currentStepIndex;
-        const isPast = idx < currentStepIndex && currentStepIndex >= 0;
         const isFuture = idx > currentStepIndex && currentStepIndex >= 0;
 
         // Hide Dead from timeline unless plant is actually dead
@@ -127,17 +126,19 @@ document.addEventListener("DOMContentLoaded", () => {
         node.appendChild(lbl);
         node.appendChild(meta);
 
-        // Click handler for edit / add (past) / advance
+        // Click handler for edit / advance
         if (loggedIn) {
             node.style.cursor = "pointer";
             node.addEventListener("click", () => {
                 if (reached) {
                     const hist = reachedByStatusId[sid];
                     if (hist) openEditStatusModal(hist);
-                } else if (isPast) {
-                    addPastStatus(sid, idx);
                 } else if (isFuture) {
                     advanceToStatus(sid, name);
+                } else if (currentStepIndex >= 0 && idx < currentStepIndex) {
+                    // A skipped earlier stage (e.g. plant created in Veg):
+                    // back-fill it, then the user can click again to edit.
+                    backfillStatus(sid, idx);
                 }
             });
         }
@@ -184,49 +185,37 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
-    // A stage before the current one may be missing from history (e.g. a
-    // plant that was started in Veg). Add it with a backdated timestamp so
-    // it lands before the current stage instead of replacing it as the
-    // plant's latest state.
-    async function addPastStatus(sid, idx) {
-        function entryDate(entry) {
-            return entry && IsleyTime.toDate(entry.date || entry.Date);
+    // Create a history entry for an earlier stage that was never logged.
+    // The date is placed between the nearest logged stages on either side
+    // (or one hour before the nearest later one) so the plant's current
+    // status, which is the entry with the latest date, does not change.
+    let backfillInFlight = false;
+    async function backfillStatus(sid, idx) {
+        // A second click before the page reloads would log the stage twice.
+        if (backfillInFlight) return;
+        backfillInFlight = true;
+        const dateOf = h => new Date(h.date || h.Date);
+        let leftDate = null, rightDate = null;
+        for (let i = idx - 1; i >= 0; i--) {
+            const h = reachedByStatusId[parseInt(statusOptions[i].dataset.statusId, 10)];
+            if (h) { leftDate = dateOf(h); break; }
         }
-
-        // Use the nearest reached stages on either side as anchors.
-        let leftDate = null;
-        for (let i = idx - 1; i >= 0 && !leftDate; i--) {
-            leftDate = entryDate(reachedByStatusId[parseInt(statusOptions[i].dataset.statusId, 10)]);
+        for (let i = idx + 1; i < statusOptions.length; i++) {
+            const h = reachedByStatusId[parseInt(statusOptions[i].dataset.statusId, 10)];
+            if (h) { rightDate = dateOf(h); break; }
         }
-        let rightDate = null;
-        for (let i = idx + 1; i < statusOptions.length && !rightDate; i++) {
-            rightDate = entryDate(reachedByStatusId[parseInt(statusOptions[i].dataset.statusId, 10)]);
-        }
-
-        let placeholder;
-        if (leftDate && rightDate) {
-            placeholder = new Date((leftDate.getTime() + rightDate.getTime()) / 2);
-        } else if (leftDate) {
-            placeholder = new Date(leftDate.getTime() + 60 * 60 * 1000);
-        } else if (rightDate) {
-            placeholder = new Date(rightDate.getTime() - 60 * 60 * 1000);
-        } else {
-            placeholder = new Date();
-        }
-
-        // Current status is the newest history row: never let the inserted
-        // row become it, even if the history is inconsistent.
-        const currentDate = entryDate(reachedByStatusId[currentStatusId]);
-        if (currentDate && placeholder.getTime() >= currentDate.getTime()) {
-            placeholder = new Date(currentDate.getTime() - 60 * 60 * 1000);
-        }
-
+        let when;
+        if (leftDate && rightDate) when = new Date((leftDate.getTime() + rightDate.getTime()) / 2);
+        else if (rightDate) when = new Date(rightDate.getTime() - 3600 * 1000);
+        else if (leftDate) when = new Date(leftDate.getTime() + 3600 * 1000);
+        else when = new Date();
         try {
-            await window.postStatus(plantId, sid, IsleyTime.toInput(placeholder));
+            await window.postStatus(plantId, sid, IsleyTime.toInput(when));
             location.reload();
         } catch (err) {
             console.error(err);
-            uiMessages.showToast(uiMessages.t('failed_to_create_placeholder_status', "Failed to create placeholder status"), "danger");
+            backfillInFlight = false;
+            if (window.uiMessages) uiMessages.showToast(uiMessages.t('failed_to_create_placeholder_status', 'Failed to create placeholder status'), "danger");
         }
     }
 
