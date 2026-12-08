@@ -804,20 +804,9 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 		defer conn.Close()
 		exec = conn
 
-		// PRAGMAs on the pinned connection — guaranteed to affect every
-		// subsequent operation on this same conn.
-		fieldLogger.Info("Applying SQLite PRAGMA optimizations for bulk import (pinned connection)")
-		if _, err := conn.ExecContext(ctx, "PRAGMA synchronous = OFF"); err != nil {
-			fieldLogger.WithError(err).Warn("Could not set PRAGMA synchronous=OFF")
-		}
-		if _, err := conn.ExecContext(ctx, "PRAGMA journal_mode = MEMORY"); err != nil {
-			fieldLogger.WithError(err).Warn("Could not set PRAGMA journal_mode=MEMORY")
-		}
-		defer func() {
-			fieldLogger.Info("Restoring SQLite PRAGMAs to safe defaults")
-			conn.ExecContext(ctx, "PRAGMA synchronous = FULL")
-			conn.ExecContext(ctx, "PRAGMA journal_mode = WAL")
-		}()
+		// Keep SQLite's normal journal and synchronous settings: the
+		// single restore transaction is what makes a failure safe, and a
+		// MEMORY journal would hold a large restore's rollback data in RAM.
 		restoreFKs, err := sqliteForeignKeysOff(ctx, conn)
 		if err != nil {
 			fieldLogger.WithError(err).Warn("Could not disable FK checks")
@@ -828,7 +817,9 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 		exec = db
 	}
 
-	// Phase 1: truncate all tables + insert reference data in one txn.
+	// One transaction for the whole restore. If any phase fails — a bad
+	// row, a full disk, the process being killed — everything rolls back
+	// to the data the install already had.
 	svc.UpdateRestoreProgress("truncating", "", 0, 0, totalTablesWithData, totalTablesWithData)
 
 	tx, err := exec.BeginTx(ctx, nil)
@@ -837,6 +828,7 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 		runErr = restoreFailed("backup_err_begin_tx", "")
 		return
 	}
+	defer tx.Rollback() // no-op once the transaction has committed
 
 	if model.IsPostgres() {
 		if _, err := tx.Exec("SET CONSTRAINTS ALL DEFERRED"); err != nil {
@@ -852,48 +844,14 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 			stmt = fmt.Sprintf("DELETE FROM %s", tbl)
 		}
 		if _, err := tx.Exec(stmt); err != nil {
-			tx.Rollback()
 			fieldLogger.WithError(err).Errorf("Failed to truncate %s", tbl)
 			runErr = restoreFailed("backup_err_truncate", tbl)
 			return
 		}
 	}
 
-	// Insert small/reference tables in the same transaction
-	tablesRestored := 0
-	for _, tbl := range insertOrder {
-		if len(tbl.rows) == 0 || largeTables[tbl.name] {
-			continue
-		}
-		tablesRestored++
-		remaining := totalTablesWithData - tablesRestored
-		svc.UpdateRestoreProgress("restoring", tbl.name, 0, 0, remaining, totalTablesWithData)
-
-		if err := insertRows(tx, tbl.name, tbl.rows); err != nil {
-			tx.Rollback()
-			fieldLogger.WithError(err).Errorf("Failed to insert into %s", tbl.name)
-			runErr = restoreFailed("backup_err_insert", tbl.name)
-			return
-		}
-		fieldLogger.Infof("Restored %d rows into %s", len(tbl.rows), tbl.name)
-	}
-	if err := restoreZoneVPDLinks(tx, zoneLinks); err != nil {
-		tx.Rollback()
-		fieldLogger.WithError(err).Error("Failed to link zones to their VPD sensors")
-		runErr = restoreFailed("backup_err_insert", "zones")
-		return
-	}
-
-	if err := tx.Commit(); err != nil {
-		fieldLogger.WithError(err).Error("Failed to commit reference data transaction")
-		runErr = restoreFailed("backup_err_commit", "")
-		return
-	}
-	fieldLogger.Info("Reference data restored, starting bulk data import")
-
-	// Phase 2: insert large tables in batched multi-row INSERTs.
-	// For SQLite, drop indexes first to avoid O(n log n) index maintenance
-	// on every insert — they'll be recreated after the bulk load.
+	// For SQLite, drop the sensor_data indexes for the bulk load and
+	// recreate them before the transaction commits.
 	sensorDataIndexes := []struct {
 		name       string
 		createStmt string
@@ -904,7 +862,7 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 
 	if model.IsSQLite() {
 		for _, idx := range sensorDataIndexes {
-			if _, err := exec.ExecContext(ctx, fmt.Sprintf("DROP INDEX IF EXISTS %s", idx.name)); err != nil {
+			if _, err := tx.Exec(fmt.Sprintf("DROP INDEX IF EXISTS %s", idx.name)); err != nil {
 				fieldLogger.WithError(err).Warnf("Could not drop index %s", idx.name)
 			} else {
 				fieldLogger.Infof("Dropped index %s for bulk import", idx.name)
@@ -912,36 +870,71 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 		}
 	}
 
+	resumeRollingAvg, err := pauseRollingAvgTrigger(tx)
+	if err != nil {
+		fieldLogger.WithError(err).Error("Failed to pause rolling average trigger")
+		runErr = restoreFailed("backup_err_insert", "sensor_data")
+		return
+	}
+
+	tablesRestored := 0
 	for _, tbl := range insertOrder {
-		if len(tbl.rows) == 0 || !largeTables[tbl.name] {
+		if len(tbl.rows) == 0 {
 			continue
 		}
 		tablesRestored++
 		remaining := totalTablesWithData - tablesRestored
 
-		totalBatches := (len(tbl.rows) + insertBatchSize - 1) / insertBatchSize
-		svc.UpdateRestoreProgress("restoring", tbl.name, 0, totalBatches, remaining, totalTablesWithData)
+		if largeTables[tbl.name] {
+			totalBatches := (len(tbl.rows) + insertBatchSize - 1) / insertBatchSize
+			svc.UpdateRestoreProgress("restoring", tbl.name, 0, totalBatches, remaining, totalTablesWithData)
+			if err := insertRowsBatchedTx(ctx, svc, tx, tbl.name, tbl.rows, insertBatchSize, remaining, totalTablesWithData); err != nil {
+				fieldLogger.WithError(err).Errorf("Failed to bulk insert into %s", tbl.name)
+				runErr = restoreFailed("backup_err_bulk_insert", tbl.name)
+				return
+			}
+			fieldLogger.Infof("Restored %d rows into %s (batched)", len(tbl.rows), tbl.name)
+			continue
+		}
 
-		if err := insertRowsBatchedWithProgress(ctx, svc, exec, tbl.name, tbl.rows, insertBatchSize, remaining, totalTablesWithData); err != nil {
-			fieldLogger.WithError(err).Errorf("Failed to bulk insert into %s", tbl.name)
-			runErr = restoreFailed("backup_err_bulk_insert", tbl.name)
+		svc.UpdateRestoreProgress("restoring", tbl.name, 0, 0, remaining, totalTablesWithData)
+		if err := insertRows(tx, tbl.name, tbl.rows); err != nil {
+			fieldLogger.WithError(err).Errorf("Failed to insert into %s", tbl.name)
+			runErr = restoreFailed("backup_err_insert", tbl.name)
 			return
 		}
-		fieldLogger.Infof("Restored %d rows into %s (batched)", len(tbl.rows), tbl.name)
+		fieldLogger.Infof("Restored %d rows into %s", len(tbl.rows), tbl.name)
 	}
 
-	// Recreate indexes after bulk load (SQLite only — Postgres TRUNCATE
-	// doesn't drop indexes so they're still there).
 	if model.IsSQLite() {
 		fieldLogger.Info("Recreating sensor_data indexes after bulk import")
 		for _, idx := range sensorDataIndexes {
-			if _, err := exec.ExecContext(ctx, idx.createStmt); err != nil {
+			if _, err := tx.Exec(idx.createStmt); err != nil {
 				fieldLogger.WithError(err).Warnf("Could not recreate index %s", idx.name)
 			} else {
 				fieldLogger.Infof("Recreated index %s", idx.name)
 			}
 		}
 	}
+
+	if err := resumeRollingAvg(); err != nil {
+		fieldLogger.WithError(err).Error("Failed to restore rolling averages")
+		runErr = restoreFailed("backup_err_insert", "sensor_data")
+		return
+	}
+
+	if err := restoreZoneVPDLinks(tx, zoneLinks); err != nil {
+		fieldLogger.WithError(err).Error("Failed to link zones to their VPD sensors")
+		runErr = restoreFailed("backup_err_insert", "zones")
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		fieldLogger.WithError(err).Error("Failed to commit restore transaction")
+		runErr = restoreFailed("backup_err_commit", "")
+		return
+	}
+	fieldLogger.Info("Database restore committed")
 
 	// Phase 3: reset Postgres sequences.
 	if model.IsPostgres() {
@@ -1257,15 +1250,6 @@ func insertRowsBatchedWithProgress(ctx context.Context, svc *BackupService, exec
 		return nil
 	}
 
-	cols := columnsFromRow(rows[0])
-	totalRows := len(rows)
-	totalBatches := (totalRows + batchSize - 1) / batchSize
-
-	if model.IsSQLite() {
-		return insertRowsPreparedWithProgress(ctx, svc, exec, table, cols, rows, batchSize, totalBatches, tablesLeft, totalTables)
-	}
-
-	// Postgres path: multi-row INSERT in batches (fast with lib/pq)
 	tx, err := exec.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin bulk insert: %w", err)
@@ -1276,6 +1260,36 @@ func insertRowsBatchedWithProgress(ctx context.Context, svc *BackupService, exec
 			tx.Rollback()
 			return err
 		}
+	}
+
+	if err := insertRowsBatchedTx(ctx, svc, tx, table, rows, batchSize, tablesLeft, totalTables); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := resumeRollingAvg(); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit bulk insert: %w", err)
+	}
+	return nil
+}
+
+// insertRowsBatchedTx inserts a large table inside an existing
+// transaction, reporting progress per batch. The caller owns the
+// transaction, the rolling-average trigger and the commit.
+func insertRowsBatchedTx(ctx context.Context, svc *BackupService, tx *sql.Tx, table string, rows []map[string]interface{}, batchSize, tablesLeft, totalTables int) error {
+	if len(rows) == 0 {
+		return nil
+	}
+
+	cols := columnsFromRow(rows[0])
+	totalRows := len(rows)
+	totalBatches := (totalRows + batchSize - 1) / batchSize
+
+	if model.IsSQLite() {
+		return insertRowsPreparedTx(svc, tx, table, cols, rows, batchSize, totalBatches, tablesLeft, totalTables)
 	}
 
 	for i := 0; i < totalRows; i += batchSize {
@@ -1290,45 +1304,23 @@ func insertRowsBatchedWithProgress(ctx context.Context, svc *BackupService, exec
 
 		stmt, allVals := buildMultiRowInsert(table, cols, batch)
 		if _, err := tx.Exec(stmt, allVals...); err != nil {
-			tx.Rollback()
 			return fmt.Errorf("insert into %s batch %d: %w", table, batchNum, err)
 		}
 
 		logger.Log.Infof("  %s: batch %d/%d (%d rows)", table, batchNum, totalBatches, len(batch))
 	}
-	if err := resumeRollingAvg(); err != nil {
-		tx.Rollback()
-		return err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit bulk insert: %w", err)
-	}
 	return nil
 }
 
-// insertRowsPreparedWithProgress uses a single prepared INSERT statement
-// executed once per row inside one transaction. This is dramatically faster
+// insertRowsPreparedTx uses a single prepared INSERT statement executed
+// once per row inside an existing transaction. This is dramatically faster
 // on SQLite because: (1) the SQL is parsed/compiled once (tiny statement),
 // (2) each Exec binds only N_cols values instead of thousands, and (3) the
 // VDBE bytecode is cached across all executions.
-func insertRowsPreparedWithProgress(ctx context.Context, svc *BackupService, exec bulkInserter, table string, cols []string, rows []map[string]interface{}, batchSize, totalBatches, tablesLeft, totalTables int) error {
-	tx, err := exec.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin prepared insert: %w", err)
-	}
-	resumeRollingAvg := func() error { return nil }
-	if table == "sensor_data" {
-		if resumeRollingAvg, err = pauseRollingAvgTrigger(tx); err != nil {
-			tx.Rollback()
-			return err
-		}
-	}
-
+func insertRowsPreparedTx(svc *BackupService, tx *sql.Tx, table string, cols []string, rows []map[string]interface{}, batchSize, totalBatches, tablesLeft, totalTables int) error {
 	stmt := buildInsertStmt(table, cols)
 	prepared, err := tx.Prepare(stmt)
 	if err != nil {
-		tx.Rollback()
 		return fmt.Errorf("prepare %s: %w", table, err)
 	}
 	defer prepared.Close()
@@ -1340,7 +1332,6 @@ func insertRowsPreparedWithProgress(ctx context.Context, svc *BackupService, exe
 			vals[j] = coerceJSONValue(row[col])
 		}
 		if _, err := prepared.Exec(vals...); err != nil {
-			tx.Rollback()
 			return fmt.Errorf("insert into %s row %d: %w", table, i, err)
 		}
 
@@ -1350,14 +1341,6 @@ func insertRowsPreparedWithProgress(ctx context.Context, svc *BackupService, exe
 			svc.UpdateRestoreProgress("restoring", table, batchNum, totalBatches, tablesLeft, totalTables)
 			logger.Log.Infof("  %s: batch %d/%d (%d rows)", table, batchNum, totalBatches, batchSize)
 		}
-	}
-
-	if err := resumeRollingAvg(); err != nil {
-		tx.Rollback()
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit prepared insert: %w", err)
 	}
 	return nil
 }

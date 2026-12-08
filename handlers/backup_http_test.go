@@ -501,6 +501,56 @@ func TestBackupHTTP_ImportBackup_ConflictWhenRestoreInProgress(t *testing.T) {
 		"import while restore in flight should be 409")
 }
 
+// TestBackupHTTP_ImportBackup_FailureRollsBackEverything forces the bulk
+// sensor_data load to fail (duplicate primary key, after the reference
+// tables were already written) and asserts the install's existing data is
+// still there.
+func TestBackupHTTP_ImportBackup_FailureRollsBackEverything(t *testing.T) {
+	t.Parallel()
+
+	db := testutil.NewTestDB(t)
+	server := testutil.NewTestServer(t, db, testutil.WithDataDir(t.TempDir()))
+
+	const apiKey = "import-rollback-key"
+	testutil.SeedAPIKey(t, db, apiKey)
+	testutil.MustExec(t, db, `INSERT INTO settings (name, value) VALUES ('canary', 'original')`)
+
+	payload := handlers.BackupPayload{
+		Manifest: handlers.BackupManifest{Version: "test", Driver: "sqlite"},
+		Settings: []map[string]interface{}{{"id": 1, "name": "canary", "value": "from-archive"}},
+		SensorData: []map[string]interface{}{
+			{"id": 1, "sensor_id": 1, "value": 1.0},
+			{"id": 1, "sensor_id": 1, "value": 2.0},
+		},
+	}
+	jsonData, err := json.Marshal(payload)
+	require.NoError(t, err)
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	w, err := zw.Create("backup.json")
+	require.NoError(t, err)
+	_, err = w.Write(jsonData)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	body, ct := testutil.MultipartBody(t, "backup", "bad.zip", zipBuf.Bytes())
+	c := server.NewClient(t)
+	resp, err := c.Do(testutil.APIReq(t, http.MethodPost, c.BaseURL+"/settings/backup/restore", apiKey, body, ct))
+	require.NoError(t, err)
+	defer testutil.DrainAndClose(resp)
+	require.Equal(t, http.StatusAccepted, resp.StatusCode)
+
+	waitForRestoreComplete(t, server.BackupService, 5*time.Second)
+
+	status := server.BackupService.RestoreSnapshot()
+	require.NotEmpty(t, status.Error, "the duplicate sensor_data id should fail the restore")
+
+	var value string
+	require.NoError(t, db.QueryRow(`SELECT value FROM settings WHERE name = 'canary'`).Scan(&value))
+	assert.Equal(t, "original", value, "a failed restore must leave the old database untouched")
+}
+
 // ---------------------------------------------------------------------------
 // GetRestoreStatus
 // ---------------------------------------------------------------------------
@@ -713,6 +763,20 @@ func TestBackupHTTP_apiReqSetsHeader(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+// waitForRestoreComplete polls the in-process BackupService until the
+// restore goroutine has finished, whether it succeeded or failed.
+func waitForRestoreComplete(t *testing.T, svc *handlers.BackupService, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !svc.RestoreSnapshot().InProgress {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("restore did not complete within %s", timeout)
+}
 
 // waitForBackupComplete polls the in-process BackupService until its
 // in-progress flag flips back to false, or the timeout expires. Used by
