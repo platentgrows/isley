@@ -32,6 +32,7 @@ package handlers_test
 import (
 	"archive/zip"
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -578,8 +579,7 @@ func TestBackupHTTP_DownloadSQLiteDB_NotFound(t *testing.T) {
 
 func TestBackupHTTP_DownloadSQLiteDB_HappyPath(t *testing.T) {
 	dbFile := filepath.Join(t.TempDir(), "isley.db")
-	const payload = "SQLite format 3\x00rest-of-the-file"
-	require.NoError(t, os.WriteFile(dbFile, []byte(payload), 0o644))
+	require.NoError(t, os.WriteFile(dbFile, []byte("placeholder"), 0o644))
 	t.Setenv("ISLEY_DB_FILE", dbFile)
 
 	db := testutil.NewTestDB(t)
@@ -598,7 +598,18 @@ func TestBackupHTTP_DownloadSQLiteDB_HappyPath(t *testing.T) {
 		"Content-Disposition should advertise an isley-* attachment filename")
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
-	assert.Equal(t, payload, string(body), "downloaded bytes should match the file on disk")
+	require.GreaterOrEqual(t, len(body), 16)
+	assert.Equal(t, "SQLite format 3\x00", string(body[:16]), "download must be a SQLite database")
+
+	// The snapshot carries the live database's rows, not the placeholder file.
+	downloaded := filepath.Join(t.TempDir(), "downloaded.db")
+	require.NoError(t, os.WriteFile(downloaded, body, 0o644))
+	downloadedDB, err := sql.Open("sqlite", downloaded)
+	require.NoError(t, err)
+	defer downloadedDB.Close()
+	var keys int
+	require.NoError(t, downloadedDB.QueryRow(`SELECT COUNT(*) FROM api_keys`).Scan(&keys))
+	assert.Equal(t, 1, keys, "snapshot must include the seeded API key")
 }
 
 // ---------------------------------------------------------------------------

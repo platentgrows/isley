@@ -366,7 +366,30 @@ func DeleteBackup(c *gin.Context) {
 // SQLite file download / upload
 // ---------------------------------------------------------------------------
 
-// DownloadSQLiteDB serves the raw SQLite database file for download.
+// snapshotSQLiteDB writes a consistent copy of db to a new temp file in
+// dir and returns its path. VACUUM INTO reads one snapshot, so rows still
+// in the WAL are included; copying isley.db alone is not a backup.
+func snapshotSQLiteDB(db *sql.DB, dir string) (string, error) {
+	f, err := os.CreateTemp(dir, "isley-snapshot-*.db")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	f.Close()
+
+	// VACUUM INTO refuses to overwrite an existing file.
+	if err := os.Remove(path); err != nil {
+		return "", err
+	}
+	stmt := fmt.Sprintf("VACUUM INTO '%s'", strings.ReplaceAll(path, "'", "''"))
+	if _, err := db.Exec(stmt); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+// DownloadSQLiteDB serves a consistent snapshot of the SQLite database.
 // Only available when the active driver is SQLite.
 func DownloadSQLiteDB(c *gin.Context) {
 	if !model.IsSQLite() {
@@ -384,8 +407,16 @@ func DownloadSQLiteDB(c *gin.Context) {
 		return
 	}
 
+	snapshot, err := snapshotSQLiteDB(BackupServiceFromContext(c).DB(), filepath.Dir(dbFile))
+	if err != nil {
+		logger.Log.WithError(err).Error("Failed to snapshot SQLite database")
+		apiInternalError(c, "api_database_error")
+		return
+	}
+	defer os.Remove(snapshot)
+
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="isley-%s.db"`, time.Now().Format("20060102-150405")))
-	c.File(dbFile)
+	c.File(snapshot)
 }
 
 // UploadSQLiteDB accepts a raw .db file upload, pauses watchers, replaces
