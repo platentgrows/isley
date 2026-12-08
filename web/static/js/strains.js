@@ -11,7 +11,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const clearBtn = document.getElementById("clearFilters");
     const resultCount = document.getElementById("resultCount");
     const viewButtons = document.querySelectorAll(".view-button");
-    const layoutButtons = document.querySelectorAll(".layout-toggle");
 
     // ----- Table header sort click -----
     const sortableTable = new IsleySortableTable(sortBy, {
@@ -28,7 +27,6 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     let currentView = "in-stock";
-    let currentLayout = localStorage.getItem("strainsLayout") || "cards";
     let allStrains = [];
 
     // Delegated click handler for strain table rows (replaces inline onclick)
@@ -37,11 +35,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (row) window.location = "/strain/" + row.dataset.strainId;
     });
 
-    // Set initial layout button state
-    layoutButtons.forEach(b => {
-        b.classList.toggle("active", b.dataset.layout === currentLayout);
-    });
-    syncLayoutVisibility();
+    list.layoutToggle({ cardsEl: cardsContainer, tableEl: tableWrap, storageKey: "strainsLayout" });
 
     // ----- Fetch strains -----
     async function fetchStrains(view) {
@@ -72,9 +66,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const feminized = filterFeminized.value;
 
         data = list.filterByText(data, query, ["name", "breeder", "short_desc", "lineage"]);
-        if (breeder) {
-            data = data.filter(s => s.breeder === breeder);
-        }
+        data = list.filterBySelect(data, breeder, "breeder");
         if (type === "auto") {
             data = data.filter(s => s.autoflower);
         } else if (type === "photo") {
@@ -88,30 +80,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         // Use table header sort if active, otherwise use dropdown
         const { key, asc } = sortableTable.getSort();
-        data.sort((a, b) => {
-            let va, vb;
-            switch (key) {
-                case "name":
-                    va = (a.name || "").toLowerCase();
-                    vb = (b.name || "").toLowerCase();
-                    return asc ? va.localeCompare(vb) : vb.localeCompare(va);
-                case "breeder":
-                    va = (a.breeder || "").toLowerCase();
-                    vb = (b.breeder || "").toLowerCase();
-                    return asc ? va.localeCompare(vb) : vb.localeCompare(va);
-                case "indica":
-                    return asc ? a.indica - b.indica : b.indica - a.indica;
-                case "sativa":
-                    return asc ? a.sativa - b.sativa : b.sativa - a.sativa;
-                case "seeds":
-                    return asc ? a.seed_count - b.seed_count : b.seed_count - a.seed_count;
-                case "feminized":
-                    if (a.feminized === b.feminized) return 0;
-                    return asc ? (a.feminized ? 1 : -1) : (a.feminized ? -1 : 1);
-                default:
-                    return 0;
-            }
-        });
+        data = list.sort(data, key, asc, (s, k) => k === "seeds" ? s.seed_count : s[k]);
 
         resultCount.textContent = pluralize(data.length, "strain");
 
@@ -225,27 +194,6 @@ document.addEventListener("DOMContentLoaded", () => {
             </tr>`;
         }).join("");
     }
-
-    // ----- Layout switching -----
-    function syncLayoutVisibility() {
-        if (currentLayout === "cards") {
-            cardsContainer.style.display = "";
-            tableWrap.style.display = "none";
-        } else {
-            cardsContainer.style.display = "none";
-            tableWrap.style.display = "";
-        }
-    }
-
-    layoutButtons.forEach(btn => {
-        btn.addEventListener("click", () => {
-            currentLayout = btn.dataset.layout;
-            localStorage.setItem("strainsLayout", currentLayout);
-            layoutButtons.forEach(b => b.classList.remove("active"));
-            btn.classList.add("active");
-            syncLayoutVisibility();
-        });
-    });
 
     // ----- Card click delegation -----
     cardsContainer.addEventListener("click", (e) => {

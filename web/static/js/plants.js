@@ -14,7 +14,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const clearBtn = document.getElementById("clearFilters");
     const resultCount = document.getElementById("resultCount");
     const viewButtons = document.querySelectorAll(".view-button");
-    const layoutButtons = document.querySelectorAll(".layout-toggle");
     const headerDynamic1 = document.getElementById("dynamicHeader1");
     const headerDynamic2 = document.getElementById("dynamicHeader2");
     const headerActions = document.getElementById("dynamicHeaderActions");
@@ -31,7 +30,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const statusIdByName = new Map(statusOptions.map(s => [s.status, s.id]));
 
     let currentView = "living";
-    let currentLayout = localStorage.getItem("plantsLayout") || "cards";
     let allPlants = [];
 
     // ----- Table header sort click -----
@@ -57,11 +55,7 @@ document.addEventListener("DOMContentLoaded", () => {
         onChange: applyFilters,
     });
 
-    // Set initial layout button state
-    layoutButtons.forEach(b => {
-        b.classList.toggle("active", b.dataset.layout === currentLayout);
-    });
-    syncLayoutVisibility();
+    list.layoutToggle({ cardsEl: cardsContainer, tableEl: tableWrap, storageKey: "plantsLayout" });
 
     // ----- Fetch plants -----
     async function fetchPlants(view, checkIfEmpty = false) {
@@ -146,6 +140,27 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     // ----- Filter + Sort -----
+    // The value a sort key stands for. The header columns col1 and col2, and
+    // the "day" dropdown option, mean different things in different views
+    // (see headerToDropdown/dropdownToHeader above), so they resolve here.
+    function plantSortValue(p, key) {
+        switch (key) {
+            case "name":   return p.name;
+            case "strain": return p.strain_name;
+            case "zone":   return p.zone_name;
+            case "status": return p.status;
+            case "weight": return p.harvest_weight;
+            // A plant that has never been watered counts as the longest ago.
+            case "water":  return p.days_since_last_watering ?? Infinity;
+            case "day":    return currentView === "harvested" || currentView === "dead" ? p.harvest_date : p.current_day;
+            case "col1":   return currentView === "dead" ? p.harvest_date
+                                : currentView === "harvested" ? p.harvest_weight
+                                : p.current_day;
+            case "col2":   return currentView === "harvested" ? p.harvest_date : p.current_day;
+            default:       return null;
+        }
+    }
+
     function applyFilters() {
         let data = [...allPlants];
         const query = searchInput.value.toLowerCase().trim();
@@ -154,76 +169,13 @@ document.addEventListener("DOMContentLoaded", () => {
         const status = filterStatus.value;
 
         data = list.filterByText(data, query, ["name", "strain_name", "breeder_name", "zone_name"]);
-        if (zone) data = data.filter(p => p.zone_name === zone);
-        if (breeder) data = data.filter(p => p.breeder_name === breeder);
-        if (status) data = data.filter(p => p.status === status);
+        data = list.filterBySelect(data, zone, "zone_name");
+        data = list.filterBySelect(data, breeder, "breeder_name");
+        data = list.filterBySelect(data, status, "status");
 
         // Use table header sort if active, otherwise use dropdown
         const { key: sortKey, asc: sortAsc } = sortableTable.getSort();
-
-        data.sort((a, b) => {
-            let va, vb;
-            switch (sortKey) {
-                case "name":
-                    va = (a.name || "").toLowerCase();
-                    vb = (b.name || "").toLowerCase();
-                    return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
-                case "day":
-                    if (currentView === "harvested" || currentView === "dead") {   // harvest / dead date
-                        va = a.harvest_date || "";
-                        vb = b.harvest_date || "";
-                        return sortAsc ? (va < vb ? -1 : va > vb ? 1 : 0) : (vb < va ? -1 : vb > va ? 1 : 0);
-                    }
-                    va = a.current_day || 0;
-                    vb = b.current_day || 0;
-                    return sortAsc ? va - vb : vb - va;
-                case "weight":
-                    va = a.harvest_weight || 0;
-                    vb = b.harvest_weight || 0;
-                    return sortAsc ? va - vb : vb - va;
-                case "col1":
-                    if (currentView === "dead") {   // col1 is the dead date
-                        va = a.harvest_date || "";
-                        vb = b.harvest_date || "";
-                        return sortAsc ? (va < vb ? -1 : va > vb ? 1 : 0) : (vb < va ? -1 : vb > va ? 1 : 0);
-                    }
-                    if (currentView === "harvested") {
-                        va = a.harvest_weight || 0;
-                        vb = b.harvest_weight || 0;
-                    } else {
-                        va = a.current_day || 0;
-                        vb = b.current_day || 0;
-                    }
-                    return sortAsc ? va - vb : vb - va;
-                case "col2":
-                    if (currentView === "harvested") {
-                        va = a.harvest_date || "";
-                        vb = b.harvest_date || "";
-                    } else {
-                        va = a.current_day || 0;
-                        vb = b.current_day || 0;
-                    }
-                    return sortAsc ? (va < vb ? -1 : va > vb ? 1 : 0) : (vb < va ? -1 : vb > va ? 1 : 0);
-                case "strain":
-                    va = (a.strain_name || "").toLowerCase();
-                    vb = (b.strain_name || "").toLowerCase();
-                    return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
-                case "zone":
-                    va = (a.zone_name || "").toLowerCase();
-                    vb = (b.zone_name || "").toLowerCase();
-                    return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
-                case "status":
-                    va = (a.status || "").toLowerCase();
-                    vb = (b.status || "").toLowerCase();
-                    return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
-                case "water":
-                    va = a.days_since_last_watering ?? 999;
-                    vb = b.days_since_last_watering ?? 999;
-                    return sortAsc ? va - vb : vb - va;
-                default:
-                    return 0;
-            }
-        });
+        data = list.sort(data, sortKey, sortAsc, plantSortValue);
 
         resultCount.textContent = pluralize(data.length, "plant");
 
@@ -399,27 +351,6 @@ document.addEventListener("DOMContentLoaded", () => {
         }).join("");
     }
 
-    // ----- Layout switching -----
-    function syncLayoutVisibility() {
-        if (currentLayout === "cards") {
-            cardsContainer.style.display = "";
-            tableWrap.style.display = "none";
-        } else {
-            cardsContainer.style.display = "none";
-            tableWrap.style.display = "";
-        }
-    }
-
-    layoutButtons.forEach(btn => {
-        btn.addEventListener("click", () => {
-            currentLayout = btn.dataset.layout;
-            localStorage.setItem("plantsLayout", currentLayout);
-            layoutButtons.forEach(b => b.classList.remove("active"));
-            btn.classList.add("active");
-            syncLayoutVisibility();
-        });
-    });
-
     // ----- Card click delegation -----
     cardsContainer.addEventListener("click", (e) => {
         // Quick action button clicks should not navigate
@@ -438,10 +369,6 @@ document.addEventListener("DOMContentLoaded", () => {
             window.location = row.dataset.href;
         }
     });
-
-    // ----- Helpers -----
-    // An instant as a datetime-local value in the instance zone.
-    const formatDateTimeLocal = IsleyTime.toInput;
 
     // ----- Quick action modal handling -----
     const quickStatusModalEl = document.getElementById("quickStatusModal");
@@ -472,7 +399,7 @@ document.addEventListener("DOMContentLoaded", () => {
             quickStatusPlantIdInput.value = statusBtn.dataset.id;
             quickStatusPlantNameInput.value = decodeURIComponent(statusBtn.dataset.name || "");
             if (statusBtn.dataset.statusId) quickStatusSelect.value = statusBtn.dataset.statusId;
-            quickStatusDate.value = formatDateTimeLocal(new Date());
+            quickStatusDate.value = IsleyTime.nowInput();
             quickStatusModal.show();
             return;
         }
@@ -483,7 +410,7 @@ document.addEventListener("DOMContentLoaded", () => {
             quickMeasurementPlantIdInput.value = measBtn.dataset.id;
             quickMeasurementPlantNameInput.value = decodeURIComponent(measBtn.dataset.name || "");
             document.getElementById("quickMeasurementValue").value = "";
-            document.getElementById("quickMeasurementDate").value = formatDateTimeLocal(new Date());
+            document.getElementById("quickMeasurementDate").value = IsleyTime.nowInput();
             quickMeasurementModal.show();
             return;
         }
@@ -494,7 +421,7 @@ document.addEventListener("DOMContentLoaded", () => {
             quickActivityPlantIdInput.value = actBtn.dataset.id;
             quickActivityPlantNameInput.value = decodeURIComponent(actBtn.dataset.name || "");
             document.getElementById("quickActivityNote").value = "";
-            document.getElementById("quickActivityDate").value = formatDateTimeLocal(new Date());
+            document.getElementById("quickActivityDate").value = IsleyTime.nowInput();
             quickActivityModal.show();
             return;
         }
@@ -512,7 +439,7 @@ document.addEventListener("DOMContentLoaded", () => {
             fetch("/plant/status", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ plant_id: plantId, status_id: statusId, date: date || formatDateTimeLocal(new Date()) }),
+                body: JSON.stringify({ plant_id: plantId, status_id: statusId, date: date || IsleyTime.nowInput() }),
             })
             .then(r => { if (!r.ok) throw new Error(); return r.json(); })
             .then(() => { if (quickStatusModal) quickStatusModal.hide(); fetchPlants(currentView); })
@@ -533,7 +460,7 @@ document.addEventListener("DOMContentLoaded", () => {
             fetch("/plantMeasurement", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ plant_id: plantId, metric_id: metricId, value: value, date: date || formatDateTimeLocal(new Date()) }),
+                body: JSON.stringify({ plant_id: plantId, metric_id: metricId, value: value, date: date || IsleyTime.nowInput() }),
             })
             .then(r => { if (!r.ok) throw new Error(); return r.json(); })
             .then(() => { if (quickMeasurementModal) quickMeasurementModal.hide(); fetchPlants(currentView); })
@@ -554,7 +481,7 @@ document.addEventListener("DOMContentLoaded", () => {
             fetch("/plantActivity", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ plant_id: plantId, activity_id: activityId, note: note, date: date || formatDateTimeLocal(new Date()) }),
+                body: JSON.stringify({ plant_id: plantId, activity_id: activityId, note: note, date: date || IsleyTime.nowInput() }),
             })
             .then(r => { if (!r.ok) throw new Error(); return r.json(); })
             .then(() => { if (quickActivityModal) quickActivityModal.hide(); fetchPlants(currentView); })

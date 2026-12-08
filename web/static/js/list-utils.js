@@ -1,38 +1,11 @@
 /**
  * list-utils.js — Shared utilities for list/filter/sort views
  * (plants, strains, sensors, activities)
+ *
+ * Uses esc() and debounce() from isley-util.js, which loads first.
  */
 (function() {
     'use strict';
-
-    /**
-     * Escape HTML to prevent XSS
-     */
-    function esc(str) {
-        if (str == null) return '';
-        const d = document.createElement('div');
-        d.textContent = String(str);
-        return d.innerHTML;
-    }
-
-    window.esc = esc;
-
-    /**
-     * Debounce function calls
-     */
-    function debounce(fn, ms) {
-        let t;
-        return function() {
-            const args = arguments;
-            const ctx = this;
-            clearTimeout(t);
-            t = setTimeout(function() {
-                fn.apply(ctx, args);
-            }, ms);
-        };
-    }
-
-    window.debounce = debounce;
 
     /**
      * Format number with pluralization
@@ -87,6 +60,13 @@
         if (config.onClear) config.onClear();
     }
 
+    // Case-insensitive, accent-sensitive, digits compared as numbers.
+    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'accent' });
+
+    function isBlank(v) {
+        return v == null || v === '' || (typeof v === 'number' && isNaN(v));
+    }
+
     /**
      * Simple list filter/sort helper
      */
@@ -112,25 +92,33 @@
             });
         },
         
+        /**
+         * A sorted copy of data; the input is left alone.
+         *
+         * getValue(item, key) picks the value to sort on (default item[key]).
+         * Text sorts case-insensitively, with runs of digits compared as
+         * numbers ("Plant 2" before "Plant 10"). Numbers and booleans sort
+         * naturally. A missing value (null, undefined, "" or NaN) always
+         * comes last, whichever way the sort runs, so ascending never opens
+         * on a screenful of blanks. Rows that compare equal keep the order
+         * they came in.
+         */
         sort: function(data, key, asc, getValue) {
-            var sorted = data.slice();
             getValue = getValue || function(item, k) { return item[k]; };
-            sorted.sort(function(a, b) {
+            var dir = asc ? 1 : -1;
+            return data.slice().sort(function(a, b) {
                 var va = getValue(a, key);
                 var vb = getValue(b, key);
-                if (va == null && vb == null) return 0;
-                if (va == null) return asc ? -1 : 1;
-                if (vb == null) return asc ? 1 : -1;
-                if (typeof va === 'string') {
-                    va = va.toLowerCase();
-                    vb = String(vb).toLowerCase();
-                    return asc ? va.localeCompare(vb) : vb.localeCompare(va);
+                var aBlank = isBlank(va);
+                var bBlank = isBlank(vb);
+                if (aBlank || bBlank) return aBlank === bBlank ? 0 : (aBlank ? 1 : -1);
+                if (typeof va === 'string' && typeof vb === 'string') {
+                    return dir * collator.compare(va, vb);
                 }
-                if (va < vb) return asc ? -1 : 1;
-                if (va > vb) return asc ? 1 : -1;
+                if (va < vb) return -dir;
+                if (va > vb) return dir;
                 return 0;
             });
-            return sorted;
         }
     };
 
@@ -188,6 +176,63 @@
             slice: function(rows) { return rows.slice((page - 1) * pageSize, page * pageSize); },
             page: function() { return page; },
         };
+    };
+
+    /**
+     * A view switch: the .layout-toggle buttons pick which container shows,
+     * and the choice is remembered in localStorage under storageKey.
+     *
+     * The plants and strains lists switch cards and table, cards by default:
+     *
+     *   list.layoutToggle({ cardsEl, tableEl, storageKey: "plantsLayout" });
+     *
+     * Other pages name their views; the first is the default:
+     *
+     *   const view = list.layoutToggle({
+     *       layouts: { calendar: calendarEl, table: tableEl },
+     *       storageKey: "activitiesLayout",
+     *       onChange: (name) => { ... },
+     *   });
+     *   view.current();      // "calendar" or "table"
+     *   view.set("table");   // switch from code, as a click would
+     *
+     * Call once, after the containers exist.
+     */
+    list.layoutToggle = function(opts) {
+        var layouts = opts.layouts || { cards: opts.cardsEl, table: opts.tableEl };
+        var names = Object.keys(layouts);
+        var buttons = document.querySelectorAll('.layout-toggle');
+        var layout = null;
+        try { layout = localStorage.getItem(opts.storageKey); } catch (e) { /* storage blocked */ }
+        if (names.indexOf(layout) < 0) layout = names[0];
+
+        function show() {
+            names.forEach(function(name) {
+                if (layouts[name]) layouts[name].style.display = name === layout ? '' : 'none';
+            });
+            buttons.forEach(function(b) {
+                var on = b.dataset.layout === layout;
+                b.classList.toggle('active', on);
+                b.setAttribute('aria-pressed', on ? 'true' : 'false');
+            });
+        }
+
+        function set(name, remember) {
+            if (names.indexOf(name) < 0) return;
+            layout = name;
+            if (remember !== false) {
+                try { localStorage.setItem(opts.storageKey, layout); } catch (e) { /* storage blocked */ }
+            }
+            show();
+            if (opts.onChange) opts.onChange(layout);
+        }
+
+        buttons.forEach(function(btn) {
+            btn.addEventListener('click', function() { set(btn.dataset.layout); });
+        });
+        show();
+
+        return { current: function() { return layout; }, set: set };
     };
 
     // The "Filters" button on small screens shows how many filters are set,

@@ -32,6 +32,187 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [2.8.2] - 2026-12-08
+
+A small fix release: the strain editor's live preview no longer lets a crafted
+link run script, and the plant, strain and sensor lists sort names naturally
+with blanks last. No database migrations.
+
+### Security
+
+- Strain add/edit pages: the live markdown preview no longer lets a link target
+  break out of its `href`. A quote in the target could add attributes such as
+  an `onmouseover` handler, and `javascript:` targets could run script; quotes
+  are now escaped, `javascript:`, `vbscript:` and `data:` targets become `#`,
+  and preview links open with `rel="noopener noreferrer"`. Both pages now share
+  one editor script. The saved description, rendered by the server, was not
+  affected. (#302)
+
+### Fixed
+
+- The plants, strains and sensors lists sort the same way: names compare runs
+  of digits as numbers, so "Plant 2" comes before "Plant 10", and rows with a
+  blank value (no zone, no breeder, no harvest weight) sort last in both
+  directions instead of first when ascending. (#301)
+
+### Changed
+
+- Internal clean-up with no change in behaviour: service queries share one
+  row-scanning helper (#303), and request handlers share the JSON-binding and
+  path-id helpers instead of repeating the same parse-and-400 blocks (#304).
+
+## [2.8.1] - 2026-12-03
+
+A small fix release: the plant timeline can back-fill earlier stages again, and
+the dashboard stops downloading Video.js until a stream plays. No database
+migrations.
+
+### Fixed
+
+- Plant page: the timeline can add earlier stages again. On a plant created in a
+  later stage (Veg, say), clicking an earlier stage that has no entry now logs it,
+  dated between its neighbours, and a second click edits the date. Clicking did
+  nothing since the timeline replaced the status ribbon. (#298)
+
+### Changed
+
+- The dashboard loads Video.js and its stylesheet only when a stream starts
+  playing, instead of downloading the player on every page load. Stream cards
+  can also be started from the keyboard (Enter or Space). (#299)
+- Dependencies: modelcontextprotocol/go-sdk 1.9.0 (#296), libopenapi 0.45.1
+  (#297); CI: sigstore/cosign-installer 4.1.4 (#295).
+
+### Removed
+
+- The unused plant status ribbon (script, styles and two translation strings). The
+  plant timeline replaced it and nothing has rendered it since. (#298)
+
+## [2.8.0] - 2026-12-01
+
+An activity calendar, a dashboard you can arrange yourself, and watering
+detection from soil-moisture probes.
+
+**Before upgrading:**
+- **Take a backup.** On first start Isley applies migration 031 (a table for
+  detected waterings and a per-plant switch). To go back to 2.7.x, restore
+  that backup: an older version won't start on the newer schema.
+- **Watering detection is off** until you switch it on in Settings →
+  Watering detection. Nothing else changes until you use it.
+- **The dashboard looks as before** until you customize it.
+
+### Added
+
+- **Calendar** (#289). The Activities page opens on a month calendar of
+  activities, stage changes, plant starts and harvests, with the chosen
+  day's entries beside it (List is a click away, and the page remembers
+  which you used). The legend hides or shows each kind, and the plant and
+  zone filters narrow it. Colours come from the theme.
+- **Customizable dashboard.** "Customize dashboard" (at the bottom, for
+  logged-in users) lets you add, remove, drag into order (or move with the
+  arrow buttons) and size widgets (a quarter to the full page; side by side
+  on a wide screen, stacked on a phone), and saves the layout for every
+  visitor. "Reset to default" brings back the standard dashboard. Each
+  widget's gear sets its look, width, and the zone or sensors it shows.
+  Widgets:
+  - **Summary**, **Zones** (the standard zone sections, all or one zone) and
+    **Calendar** (month, week strip, or the last 7 days).
+  - **Plants** (cards, table or compact list) and **Sensors** (tiles, cards
+    with a 6 h / 24 h / 7 d history line, or a table; a zone's sensors or
+    ones you pick).
+  - **Sensor graph** (up to eight sensors, an axis per unit), **Recent
+    activity** (the latest 5, 10 or 20 entries), **Needs attention** (plants
+    overdue for water or feed at thresholds you choose, harvests due within
+    a week) and **Grow progress** (each plant's day in its strain's cycle,
+    with the estimated harvest date).
+  - **Detected waterings** (below).
+- **Watering detection** (Settings → Watering detection). With a
+  soil-moisture probe linked to a growing plant, Isley notices the jump a
+  watering makes and suggests logging it, unless a watering or feeding is
+  already logged within 12 hours. Tuned on real probe data, it found 13 of
+  17 logged waterings, typically within 5 minutes of the logged time.
+  Probes lying out of the soil, and pushing them back into a pot, don't
+  count. Settings shows what the chosen threshold would have suggested over
+  the last 30 days, and each plant with a probe has its own on/off switch.
+  - Suggestions show on the dashboard (a banner while any are waiting, or
+    the widget), at the top of the Activities page and on the plant's page,
+    as dashed markers on the calendars, and as a count on the Activity Log
+    menu item. Plants watered together form one group: **Accept all** logs a
+    watering on each at the detected time; **Review…** lets you untick
+    plants, log it as a feed or another type with its measurements, and
+    change the time or note; **Dismiss** sets it aside.
+  - API v1: `GET /suggestions`, `POST /suggestions/accept` and `POST
+    /suggestions/dismiss`; `GET /instance` reports
+    `features.watering_detection`. The API guide has a recipe.
+  - MCP: `list_watering_suggestions`, `accept_watering_suggestions` and
+    `dismiss_watering_suggestions`; `get_overview` says how many are waiting.
+
+### Changed
+
+- The Activities page opens on the calendar; the activity log is the List
+  view.
+- `GET /sensors/sparklines` serves short sensor histories for the
+  dashboard's sparklines and graphs.
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+- Clicking an entry in the activity log opens its edit dialog again, and the
+  dialog keeps the measurements recorded with the activity.
+
+### Security
+
+## [2.7.2] - 2026-12-01
+
+### Added
+
+### Changed
+
+- Front-end cleanup: one shared `esc()` and `debounce()` in `isley-util.js`
+  (#290), one cards/table layout switch for the plants and strains lists
+  (#291), and the unused `formatDateTimeLocal` wrappers removed (#292).
+- CI runs the front-end checks: every script in `web/static/js` is
+  syntax-checked and the `node:test` suite in `tests/js/` runs on GitHub and
+  GitLab (#281).
+- Pull requests now go to `dev` instead of `main`; see CONTRIBUTING.md.
+- Dependencies: modernc.org/sqlite 1.63.0 (#284), libopenapi-validator 0.16.5
+  (#285), libopenapi 0.44.0 (#286).
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+- Camera stream names containing `&` no longer show as `&amp;` in the image's
+  alt text.
+- Names containing an apostrophe or a quotation mark (a sensor called
+  `Bob's tent`, say) no longer break the sensor, plant and strain lists:
+  `esc()` now escapes quotes, so its output is safe inside HTML attributes.
+- Autocomplete dropdowns no longer corrupt an option when the typed text matches
+  part of an HTML entity, for example `amp` against `A&B Genetics`. (#290)
+
+### Security
+
+## [2.7.1] - 2026-11-20
+
+### Added
+
+### Changed
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+- Settings → Appearance: changing the default theme no longer reloads the
+  page onto the Settings tab; it comes back to Appearance (#279, #280).
+
+### Security
+
 ## [2.7.0] - 2026-11-19
 
 ### Added

@@ -36,7 +36,11 @@
     <link rel="stylesheet" href="{{ asset "/static/css/dashboard.css" }}">
     <link rel="stylesheet" href="{{ asset "/static/css/smoke-reports.css" }}">
     <link rel="stylesheet" href="{{ asset "/static/css/settings.css" }}">
+    <link rel="stylesheet" href="{{ asset "/static/css/calendar.css" }}">
+    <link rel="stylesheet" href="{{ asset "/static/css/suggestions.css" }}">
     <script src="{{ asset "/static/js/theme.js" }}"></script>
+    <!-- General helpers: esc, debounce (loaded first so every script below can use them) -->
+    <script src="{{ asset "/static/js/isley-util.js" }}"></script>
     <script src="{{ asset "/static/js/csrf.js" }}"></script>
     <script src="{{ asset "/static/js/isley-time.js" }}"></script>
     <!-- Harvest weight display units (grams/ounces) -->
@@ -45,6 +49,6 @@
     <script src="{{ asset "/static/js/isley-autocomplete.js" }}"></script>
     <!-- Reusable sortable table arrows (loaded early for page scripts) -->
     <script src="{{ asset "/static/js/isley-sortable-table.js" }}"></script>
-    <!-- Shared list/filter helpers: esc, debounce, pluralize, populateFilter, clearFilters, list (loaded early for page scripts) -->
+    <!-- Shared list/filter helpers: pluralize, populateFilter, clearFilters, list (loaded early for page scripts) -->
     <script src="{{ asset "/static/js/list-utils.js" }}"></script>
 {{ end }}
