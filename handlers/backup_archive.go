@@ -246,6 +246,29 @@ func parseBackupArchiveFile(path string, maxBytes int64) (BackupPayload, error) 
 	return parseBackupArchive(&zr.Reader, maxBytes)
 }
 
+// errBackupJSONTooLarge rejects a backup.json that expands past the
+// configured upload cap.
+var errBackupJSONTooLarge = errors.New("backup.json exceeds the maximum size")
+
+// capReader stops a decompression bomb at the byte cap even when the zip
+// header's declared uncompressed size is spoofed.
+type capReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		return 0, errBackupJSONTooLarge
+	}
+	if int64(len(p)) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.r.Read(p)
+	c.left -= int64(n)
+	return n, err
+}
+
 func parseBackupArchive(zr *zip.Reader, maxBytes int64) (BackupPayload, error) {
 	for _, zf := range zr.File {
 		if zf.Name != "backup.json" {
@@ -253,7 +276,7 @@ func parseBackupArchive(zr *zip.Reader, maxBytes int64) (BackupPayload, error) {
 		}
 		// Reject a declared oversized entry before inflating anything.
 		if maxBytes > 0 && int64(zf.UncompressedSize64) > maxBytes {
-			return BackupPayload{}, fmt.Errorf("backup.json exceeds %d bytes", maxBytes)
+			return BackupPayload{}, fmt.Errorf("%w: %d bytes", errBackupJSONTooLarge, maxBytes)
 		}
 		rc, err := zf.Open()
 		if err != nil {
@@ -263,13 +286,16 @@ func parseBackupArchive(zr *zip.Reader, maxBytes int64) (BackupPayload, error) {
 		var r io.Reader = rc
 		if maxBytes > 0 {
 			// The extra byte lets a spoofed header still hit the cap.
-			r = io.LimitReader(rc, maxBytes+1)
+			r = &capReader{r: rc, left: maxBytes + 1}
 		}
 		var payload BackupPayload
 		dec := json.NewDecoder(r)
 		dec.UseNumber() // preserve int vs float fidelity
 		decodeErr := dec.Decode(&payload)
 		rc.Close()
+		if errors.Is(decodeErr, errBackupJSONTooLarge) {
+			return BackupPayload{}, fmt.Errorf("%w: %d bytes", errBackupJSONTooLarge, maxBytes)
+		}
 		if decodeErr != nil {
 			return BackupPayload{}, fmt.Errorf("decode backup.json: %w", decodeErr)
 		}

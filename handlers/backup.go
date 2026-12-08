@@ -694,6 +694,10 @@ func ImportBackup(c *gin.Context) {
 		os.Remove(uploadPath)
 		fieldLogger.WithError(err).Error("Uploaded file is not a valid backup")
 		svc.AbortRestore()
+		if errors.Is(err, errBackupJSONTooLarge) {
+			apiBadRequest(c, "api_backup_file_too_large")
+			return
+		}
 		apiBadRequest(c, "api_invalid_backup_file")
 		return
 	}

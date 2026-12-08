@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -231,6 +232,24 @@ func TestParseBackupArchive_BadJSON(t *testing.T) {
 
 	_, err = handlers.ParseBackupArchive(buf.Bytes())
 	assert.Error(t, err)
+}
+
+// A small zip can expand backup.json without bound; the configured cap
+// must stop it.
+func TestParseBackupArchive_RejectsOversizeJSON(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("backup.json")
+	require.NoError(t, err)
+	_, err = w.Write([]byte(`{"settings":[` + strings.Repeat(`{"name":"x"},`, 100) + `{}]}`))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	_, err = handlers.ParseBackupArchive(buf.Bytes(), 64)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "maximum size")
 }
 
 // ---------------------------------------------------------------------------
