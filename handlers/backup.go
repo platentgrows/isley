@@ -677,13 +677,16 @@ func ImportBackup(c *gin.Context) {
 	// reach into the per-engine Store after the request returns. The Store
 	// itself is still passed so the post-restore reload populates the live
 	// engine's view of settings.
-	go runRestore(svc, payload, body, maxBackupSize, ConfigStoreFromContext(c))
+	go runRestore(svc, payload, body, maxBackupSize, ConfigStoreFromContext(c), UploadDirFromContext(c))
 
 	c.JSON(http.StatusAccepted, gin.H{"message": T(c, "api_restore_started")})
 }
 
 // runRestore performs the actual database restore work in a background goroutine.
-func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBackupSize int64, store *config.Store) {
+func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBackupSize int64, store *config.Store, uploadsDir string) {
+	if uploadsDir == "" {
+		uploadsDir = DefaultUploadDir
+	}
 	fieldLogger := logger.Log.WithField("handler", "runRestore")
 	upgradeLegacyPayload(&payload)
 
@@ -960,8 +963,6 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 	// ---- extract upload files ---------------------------------------------
 	svc.UpdateRestoreProgress("extracting", "", 0, 0, 0, totalTablesWithData)
 
-	uploadsDir := "uploads"
-
 	// Re-open the zip from the in-memory body (the original zr may be stale
 	// since we're in a different goroutine context, but we kept zipBody).
 	zr2, err := zip.NewReader(bytes.NewReader(zipBody), int64(len(zipBody)))
@@ -977,76 +978,13 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 		}
 
 		if hasUploads {
-			if err := os.RemoveAll(uploadsDir); err != nil {
-				fieldLogger.WithError(err).Warn("Could not clean existing uploads dir")
-			}
-
-			var extractedBytes int64
-			extractLimit := maxBackupSize
-			extractAborted := false
-
-			for _, zf := range zr2.File {
-				if !strings.HasPrefix(zf.Name, "uploads/") || strings.HasSuffix(zf.Name, "/") {
-					continue
-				}
-				dest := filepath.Join(".", zf.Name)
-				if !strings.HasPrefix(filepath.Clean(dest), "uploads") {
-					fieldLogger.Warnf("Skipping suspicious zip entry: %s", zf.Name)
-					continue
-				}
-
-				// Check the declared uncompressed size before extraction
-				if extractedBytes+int64(zf.UncompressedSize64) > extractLimit {
-					fieldLogger.Errorf("Extraction limit exceeded: %d + %d > %d bytes",
-						extractedBytes, zf.UncompressedSize64, extractLimit)
-					extractAborted = true
-					break
-				}
-
-				if err := os.MkdirAll(filepath.Dir(dest), os.ModePerm); err != nil {
-					fieldLogger.WithError(err).Errorf("Failed to create dir for %s", dest)
-					continue
-				}
-
-				rc, err := zf.Open()
-				if err != nil {
-					fieldLogger.WithError(err).Errorf("Failed to open zip entry %s", zf.Name)
-					continue
-				}
-
-				out, err := os.Create(dest)
-				if err != nil {
-					rc.Close()
-					fieldLogger.WithError(err).Errorf("Failed to create file %s", dest)
-					continue
-				}
-
-				// Use a limited reader to enforce the cap even if the declared
-				// size in the zip header is spoofed (decompression bomb defense).
-				remaining := extractLimit - extractedBytes
-				written, copyErr := io.Copy(out, io.LimitReader(rc, remaining+1))
-				out.Close()
-				rc.Close()
-
-				if written > remaining {
-					fieldLogger.Errorf("Extraction limit exceeded during write of %s", zf.Name)
-					os.Remove(dest)
-					extractAborted = true
-					break
-				}
-
-				extractedBytes += written
-				if copyErr != nil {
-					fieldLogger.WithError(copyErr).Errorf("Failed to write file %s", dest)
-				}
-				filesRestored++
-			}
-
-			if extractAborted {
-				runErr = fmt.Errorf("api_backup_extract_too_large")
-				fieldLogger.Error("Restore aborted: extraction size limit exceeded")
+			files, err := extractUploads(zr2, uploadsDir, maxBackupSize)
+			if err != nil {
+				fieldLogger.WithError(err).Error("Restore aborted: existing uploads were kept")
+				runErr = err
 				return
 			}
+			filesRestored = files
 		}
 	}
 
@@ -1063,6 +1001,87 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 		fieldLogger.WithError(err).Error("Failed to convert restored times to UTC")
 		runErr = restoreFailed("backup_err_convert_times", "")
 	}
+}
+
+// extractUploads extracts every uploads/ entry into a staging directory
+// and swaps it in only after the whole extraction succeeded, so a rejected
+// or interrupted archive leaves the current photos in place.
+func extractUploads(zr *zip.Reader, uploadsDir string, limit int64) (int, error) {
+	staging := uploadsDir + ".tmp"
+	if err := os.RemoveAll(staging); err != nil {
+		return 0, err
+	}
+	if err := os.MkdirAll(staging, os.ModePerm); err != nil {
+		return 0, err
+	}
+
+	swapped := false
+	defer func() {
+		if !swapped {
+			os.RemoveAll(staging)
+		}
+	}()
+
+	var extracted int64
+	files := 0
+	for _, zf := range zr.File {
+		if !strings.HasPrefix(zf.Name, "uploads/") || strings.HasSuffix(zf.Name, "/") {
+			continue
+		}
+
+		dest := filepath.Join(staging, filepath.FromSlash(strings.TrimPrefix(zf.Name, "uploads/")))
+		rel, err := filepath.Rel(staging, dest)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			return 0, fmt.Errorf("suspicious zip entry: %s", zf.Name)
+		}
+
+		// Check the declared uncompressed size before extraction.
+		if extracted+int64(zf.UncompressedSize64) > limit {
+			return 0, fmt.Errorf("api_backup_extract_too_large")
+		}
+
+		if err := os.MkdirAll(filepath.Dir(dest), os.ModePerm); err != nil {
+			return 0, err
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return 0, err
+		}
+		out, err := os.Create(dest)
+		if err != nil {
+			rc.Close()
+			return 0, err
+		}
+
+		// The limited reader enforces the cap even if the declared size in
+		// the zip header is spoofed (decompression bomb defense).
+		remaining := limit - extracted
+		written, copyErr := io.Copy(out, io.LimitReader(rc, remaining+1))
+		out.Close()
+		rc.Close()
+		if written > remaining {
+			return 0, fmt.Errorf("api_backup_extract_too_large")
+		}
+		if copyErr != nil {
+			return 0, copyErr
+		}
+
+		extracted += written
+		files++
+	}
+
+	old := uploadsDir + ".old"
+	os.RemoveAll(old)
+	if err := os.Rename(uploadsDir, old); err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	if err := os.Rename(staging, uploadsDir); err != nil {
+		os.Rename(old, uploadsDir) // put the old tree back
+		return 0, err
+	}
+	os.RemoveAll(old)
+	swapped = true
+	return files, nil
 }
 
 // convertRestoredTimes brings restored data to UTC storage. An archive made
