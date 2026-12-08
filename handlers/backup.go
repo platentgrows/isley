@@ -475,6 +475,37 @@ func UploadSQLiteDB(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{"message": T(c, "api_restore_started")})
 }
 
+// replaceSQLiteFile writes data to dbFile via dbFile.tmp, syncs it, and
+// renames it into place. Any failure leaves the old database intact; the
+// stale WAL and SHM are only removed once the new file is ready.
+func replaceSQLiteFile(dbFile string, data []byte) error {
+	tmp := dbFile + ".tmp"
+
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
+	if closeErr := f.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		os.Remove(tmp)
+		return writeErr
+	}
+
+	os.Remove(dbFile + "-wal")
+	os.Remove(dbFile + "-shm")
+	if err := os.Rename(tmp, dbFile); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 // runSQLiteFileRestore replaces the current SQLite file with the uploaded one.
 func runSQLiteFileRestore(svc *BackupService, data []byte, store *config.Store) {
 	fieldLogger := logger.Log.WithField("handler", "runSQLiteFileRestore")
@@ -506,15 +537,12 @@ func runSQLiteFileRestore(svc *BackupService, data []byte, store *config.Store) 
 		return
 	}
 
-	// Remove WAL and SHM files if they exist (stale after file swap)
-	os.Remove(dbFile + "-wal")
-	os.Remove(dbFile + "-shm")
-
-	// Write the new database file
-	if err := os.WriteFile(dbFile, data, 0644); err != nil {
+	// Write the new database file beside the live one and rename it into
+	// place, so a failed or interrupted write leaves the old database.
+	if err := replaceSQLiteFile(dbFile, data); err != nil {
 		fieldLogger.WithError(err).Error("Failed to write new database file")
 		runErr = restoreFailed("backup_err_write_db", "")
-		// Try to reopen the old DB (may fail if we partially wrote)
+		// The old file is still there; reopen it.
 		model.InitDB()
 		return
 	}
