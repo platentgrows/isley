@@ -638,8 +638,8 @@ func runSQLiteFileRestore(svc *BackupService, uploadPath string, store *config.S
 // ---------------------------------------------------------------------------
 
 // largeTables lists tables that may contain hundreds of thousands of rows.
-// These are inserted in batches (separate transactions) rather than in one
-// giant transaction, so the SQLite write lock is released periodically.
+// These are inserted with the batched prepared path instead of one giant
+// multi-row insert.
 var largeTables = map[string]bool{
 	"sensor_data":        true,
 	"sensor_data_hourly": true,
@@ -733,7 +733,6 @@ func runRestore(svc *BackupService, payload BackupPayload, zipPath string, maxBa
 	}
 	defer os.Remove(zipPath)
 	fieldLogger := logger.Log.WithField("handler", "runRestore")
-	upgradeLegacyPayload(&payload)
 
 	var (
 		filesRestored int
@@ -756,68 +755,8 @@ func runRestore(svc *BackupService, payload BackupPayload, zipPath string, maxBa
 		return
 	}
 
-	// Tables in deletion order (children first) to satisfy FK constraints.
-	truncateOrder := []string{
-		// Derived from sensor data; the detector finds them again.
-		"activity_suggestion",
-		"smoke_report_score",
-		"smoke_report",
-		"smoke_report_criterion",
-		"plant_activity",
-		"plant_measurements",
-		"plant_status_log",
-		"plant_images",
-		"streams",
-		"strain_lineage",
-		"plant_sensor",
-		"plant",
-		"sensor_data_hourly",
-		"sensor_data",
-		"rolling_averages",
-		"sensors",
-		"strain",
-		"activity_metric",
-		"activity",
-		"metric",
-		"plant_status",
-		"breeder",
-		"zones",
-		"api_keys",
-		"settings",
-	}
-
-	zones, zoneLinks := splitZoneVPDLinks(payload.Zones)
-
-	// Tables in insertion order (parents first).
-	insertOrder := []struct {
-		name string
-		rows []map[string]interface{}
-	}{
-		{"settings", payload.Settings},
-		{"api_keys", payload.APIKeys},
-		{"zones", zones},
-		{"breeder", payload.Breeders},
-		{"plant_status", payload.PlantStatuses},
-		{"metric", payload.Metrics},
-		{"activity", payload.Activities},
-		{"activity_metric", payload.ActivityMetric},
-		{"sensors", payload.Sensors},
-		{"sensor_data", payload.SensorData},
-		{"sensor_data_hourly", payload.SensorDataHourly},
-		{"rolling_averages", payload.RollingAvgs},
-		{"strain", payload.Strains},
-		{"strain_lineage", payload.StrainLineage},
-		{"plant", payload.Plants},
-		{"plant_sensor", payload.PlantSensors},
-		{"plant_status_log", payload.PlantStatusLog},
-		{"plant_measurements", payload.PlantMeasure},
-		{"plant_activity", payload.PlantActivity},
-		{"plant_images", payload.PlantImages},
-		{"streams", payload.Streams},
-		{"smoke_report_criterion", payload.SmokeCriteria},
-		{"smoke_report", payload.SmokeReports},
-		{"smoke_report_score", payload.SmokeScores},
-	}
+	// Lay the tables out in restore order (parents first).
+	insertOrder, zoneLinks := planRestore(&payload)
 
 	// Count tables with data for progress tracking
 	totalTablesWithData := 0
@@ -884,18 +823,10 @@ func runRestore(svc *BackupService, payload BackupPayload, zipPath string, maxBa
 		}
 	}
 
-	for _, tbl := range tablesToTruncate(truncateOrder, insertOrder) {
-		var stmt string
-		if model.IsPostgres() {
-			stmt = fmt.Sprintf("TRUNCATE TABLE %s CASCADE", tbl)
-		} else {
-			stmt = fmt.Sprintf("DELETE FROM %s", tbl)
-		}
-		if _, err := tx.Exec(stmt); err != nil {
-			fieldLogger.WithError(err).Errorf("Failed to truncate %s", tbl)
-			runErr = restoreFailed("backup_err_truncate", tbl)
-			return
-		}
+	if err := truncateRestoreTables(tx, insertOrder); err != nil {
+		fieldLogger.WithError(err).Error("Failed to truncate tables")
+		runErr = restoreFailed("backup_err_truncate", "")
+		return
 	}
 
 	// For SQLite, drop the sensor_data indexes for the bulk load and
@@ -925,33 +856,10 @@ func runRestore(svc *BackupService, payload BackupPayload, zipPath string, maxBa
 		return
 	}
 
-	tablesRestored := 0
-	for _, tbl := range insertOrder {
-		if len(tbl.rows) == 0 {
-			continue
-		}
-		tablesRestored++
-		remaining := totalTablesWithData - tablesRestored
-
-		if largeTables[tbl.name] {
-			totalBatches := (len(tbl.rows) + insertBatchSize - 1) / insertBatchSize
-			svc.UpdateRestoreProgress("restoring", tbl.name, 0, totalBatches, remaining, totalTablesWithData)
-			if err := insertRowsBatchedTx(ctx, svc, tx, tbl.name, tbl.rows, insertBatchSize, remaining, totalTablesWithData); err != nil {
-				fieldLogger.WithError(err).Errorf("Failed to bulk insert into %s", tbl.name)
-				runErr = restoreFailed("backup_err_bulk_insert", tbl.name)
-				return
-			}
-			fieldLogger.Infof("Restored %d rows into %s (batched)", len(tbl.rows), tbl.name)
-			continue
-		}
-
-		svc.UpdateRestoreProgress("restoring", tbl.name, 0, 0, remaining, totalTablesWithData)
-		if err := insertRows(tx, tbl.name, tbl.rows); err != nil {
-			fieldLogger.WithError(err).Errorf("Failed to insert into %s", tbl.name)
-			runErr = restoreFailed("backup_err_insert", tbl.name)
-			return
-		}
-		fieldLogger.Infof("Restored %d rows into %s", len(tbl.rows), tbl.name)
+	if err := restoreTablesTx(ctx, tx, svc, insertOrder); err != nil {
+		fieldLogger.WithError(err).Error("Failed to restore table data")
+		runErr = restoreFailed("backup_err_insert", "")
+		return
 	}
 
 	if model.IsSQLite() {
@@ -984,26 +892,10 @@ func runRestore(svc *BackupService, payload BackupPayload, zipPath string, maxBa
 	}
 	fieldLogger.Info("Database restore committed")
 
-	// Phase 3: reset Postgres sequences.
 	if model.IsPostgres() {
 		svc.UpdateRestoreProgress("sequences", "", 0, 0, 0, totalTablesWithData)
-		seqTables := []string{
-			"settings", "api_keys", "zones", "breeder", "sensors", "sensor_data",
-			"strain", "strain_lineage", "plant_status", "plant",
-			"plant_status_log", "metric", "plant_measurements",
-			"activity", "activity_metric", "plant_activity", "plant_images", "streams",
-			"smoke_report_criterion", "smoke_report", "smoke_report_score",
-		}
-		for _, tbl := range seqTables {
-			q := fmt.Sprintf(
-				"SELECT setval(pg_get_serial_sequence('%s', 'id'), COALESCE(MAX(id), 1)) FROM %s",
-				tbl, tbl,
-			)
-			if _, err := db.Exec(q); err != nil {
-				fieldLogger.WithError(err).Debugf("Could not reset sequence for %s", tbl)
-			}
-		}
 	}
+	resetRestoreSequences(db)
 
 	// ---- extract upload files ---------------------------------------------
 	svc.UpdateRestoreProgress("extracting", "", 0, 0, 0, totalTablesWithData)
@@ -1211,10 +1103,7 @@ var seededTablesSafeToSkip = map[string]bool{
 // record which tables the archive's Isley version knew about. Left as a
 // follow-up; the allow-list is the pragmatic fix for the one table that
 // currently needs it.
-func tablesToTruncate(truncateOrder []string, insertOrder []struct {
-	name string
-	rows []map[string]interface{}
-}) []string {
+func tablesToTruncate(truncateOrder []string, insertOrder []restoreTable) []string {
 	hasRows := make(map[string]bool, len(insertOrder))
 	for _, t := range insertOrder {
 		hasRows[t.name] = len(t.rows) > 0
@@ -1304,6 +1193,14 @@ type bulkInserter interface {
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
+// updateRestoreProgress reports progress when a service is attached.
+// ApplyBackupToDB passes nil.
+func updateRestoreProgress(svc *BackupService, phase, table string, batchNum, totalBatches, tablesLeft, totalTables int) {
+	if svc != nil {
+		svc.UpdateRestoreProgress(phase, table, batchNum, totalBatches, tablesLeft, totalTables)
+	}
+}
+
 // insertRowsBatchedWithProgress inserts rows into a large table with
 // progress updates. For Postgres it uses multi-row INSERTs in chunks.
 // For SQLite it uses a single prepared statement executed per-row inside
@@ -1365,7 +1262,7 @@ func insertRowsBatchedTx(ctx context.Context, svc *BackupService, tx *sql.Tx, ta
 		batch := rows[i:end]
 		batchNum := i/batchSize + 1
 
-		svc.UpdateRestoreProgress("restoring", table, batchNum, totalBatches, tablesLeft, totalTables)
+		updateRestoreProgress(svc, "restoring", table, batchNum, totalBatches, tablesLeft, totalTables)
 
 		stmt, allVals := buildMultiRowInsert(table, cols, batch)
 		if _, err := tx.Exec(stmt, allVals...); err != nil {
@@ -1403,7 +1300,7 @@ func insertRowsPreparedTx(svc *BackupService, tx *sql.Tx, table string, cols []s
 		// Update progress every batchSize rows
 		if (i+1)%batchSize == 0 || i == totalRows-1 {
 			batchNum := i/batchSize + 1
-			svc.UpdateRestoreProgress("restoring", table, batchNum, totalBatches, tablesLeft, totalTables)
+			updateRestoreProgress(svc, "restoring", table, batchNum, totalBatches, tablesLeft, totalTables)
 			logger.Log.Infof("  %s: batch %d/%d (%d rows)", table, batchNum, totalBatches, batchSize)
 		}
 	}

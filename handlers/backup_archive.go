@@ -540,16 +540,16 @@ func execAll(tx *sql.Tx, what string, stmts ...string) error {
 	return nil
 }
 
-func ApplyBackupToDB(ctx context.Context, db *sql.DB, payload BackupPayload) error {
-	if db == nil {
-		return fmt.Errorf("ApplyBackupToDB: db is required")
-	}
-	upgradeLegacyPayload(&payload)
-	zones, zoneLinks := splitZoneVPDLinks(payload.Zones)
-	payload.Zones = zones
+// restoreTable is one table's rows, in the order the restore writes them.
+type restoreTable struct {
+	name string
+	rows []map[string]interface{}
+}
 
-	// Tables in deletion order (children first) to satisfy FK constraints.
-	truncateOrder := []string{
+var (
+	// restoreTruncateOrder lists tables children-first so the wipe
+	// satisfies foreign keys.
+	restoreTruncateOrder = []string{
 		// Derived from sensor data; the detector finds them again.
 		"activity_suggestion",
 		"smoke_report_score",
@@ -578,28 +578,36 @@ func ApplyBackupToDB(ctx context.Context, db *sql.DB, payload BackupPayload) err
 		"settings",
 	}
 
-	// Tables in insertion order (parents first).
-	insertOrder := []struct {
-		name string
-		rows []map[string]interface{}
-	}{
+	// restoreSequenceTables are the Postgres tables whose id sequence must
+	// be bumped past the imported ids after the rows land.
+	restoreSequenceTables = []string{
+		"settings", "api_keys", "zones", "breeder", "sensors", "sensor_data",
+		"strain", "strain_lineage", "plant_status", "plant",
+		"plant_status_log", "metric", "plant_measurements",
+		"activity", "activity_metric", "plant_activity", "plant_images", "streams",
+		"smoke_report_criterion", "smoke_report", "smoke_report_score",
+	}
+)
+
+// planRestore upgrades legacy payloads and lays their tables out
+// parents-first. The returned zone links are applied after the rows.
+func planRestore(payload *BackupPayload) ([]restoreTable, []zoneVPDLink) {
+	upgradeLegacyPayload(payload)
+	zones, zoneLinks := splitZoneVPDLinks(payload.Zones)
+	return []restoreTable{
 		{"settings", payload.Settings},
 		{"api_keys", payload.APIKeys},
-		{"zones", payload.Zones},
+		{"zones", zones},
 		{"breeder", payload.Breeders},
 		{"plant_status", payload.PlantStatuses},
 		{"metric", payload.Metrics},
 		{"activity", payload.Activities},
 		{"activity_metric", payload.ActivityMetric},
 		{"sensors", payload.Sensors},
-		// rolling_averages BEFORE sensor_data: there's an AFTER INSERT
-		// trigger on sensor_data that does INSERT OR REPLACE INTO
-		// rolling_averages, so it would clobber a regular INSERT into
-		// rolling_averages performed afterward (and worse, in a single
-		// transaction the trigger pre-populates the rows and the
-		// payload INSERT hits a UNIQUE conflict). Production splits
-		// sensor_data into a second transaction which has the same
-		// effective ordering.
+		// rolling_averages BEFORE sensor_data: the AFTER INSERT trigger on
+		// sensor_data does INSERT OR REPLACE INTO rolling_averages, which
+		// would clobber a regular INSERT into rolling_averages performed
+		// afterward.
 		{"rolling_averages", payload.RollingAvgs},
 		{"sensor_data", payload.SensorData},
 		{"sensor_data_hourly", payload.SensorDataHourly},
@@ -615,7 +623,81 @@ func ApplyBackupToDB(ctx context.Context, db *sql.DB, payload BackupPayload) err
 		{"smoke_report_criterion", payload.SmokeCriteria},
 		{"smoke_report", payload.SmokeReports},
 		{"smoke_report_score", payload.SmokeScores},
+	}, zoneLinks
+}
+
+// truncateRestoreTables wipes the tables a restore is about to refill,
+// skipping seeded tables the archive has no rows for.
+func truncateRestoreTables(tx *sql.Tx, insertOrder []restoreTable) error {
+	for _, tbl := range tablesToTruncate(restoreTruncateOrder, insertOrder) {
+		stmt := fmt.Sprintf("DELETE FROM %s", tbl)
+		if model.IsPostgres() {
+			stmt = fmt.Sprintf("TRUNCATE TABLE %s CASCADE", tbl)
+		}
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("truncate %s: %w", tbl, err)
+		}
 	}
+	return nil
+}
+
+// restoreTablesTx writes every table in plan order inside tx. svc may be
+// nil when no progress reporting is needed.
+func restoreTablesTx(ctx context.Context, tx *sql.Tx, svc *BackupService, plan []restoreTable) error {
+	total := 0
+	for _, tbl := range plan {
+		if len(tbl.rows) > 0 {
+			total++
+		}
+	}
+
+	done := 0
+	for _, tbl := range plan {
+		if len(tbl.rows) == 0 {
+			continue
+		}
+		done++
+		left := total - done
+
+		if largeTables[tbl.name] {
+			batches := (len(tbl.rows) + insertBatchSize - 1) / insertBatchSize
+			updateRestoreProgress(svc, "restoring", tbl.name, 0, batches, left, total)
+			if err := insertRowsBatchedTx(ctx, svc, tx, tbl.name, tbl.rows, insertBatchSize, left, total); err != nil {
+				return fmt.Errorf("bulk insert into %s: %w", tbl.name, err)
+			}
+			continue
+		}
+
+		updateRestoreProgress(svc, "restoring", tbl.name, 0, 0, left, total)
+		if err := insertRows(tx, tbl.name, tbl.rows); err != nil {
+			return fmt.Errorf("insert into %s: %w", tbl.name, err)
+		}
+	}
+	return nil
+}
+
+// resetRestoreSequences bumps each Postgres id sequence past the imported
+// max id so later inserts don't collide. No-op on SQLite.
+func resetRestoreSequences(db *sql.DB) {
+	if !model.IsPostgres() {
+		return
+	}
+	for _, tbl := range restoreSequenceTables {
+		q := fmt.Sprintf(
+			"SELECT setval(pg_get_serial_sequence('%s', 'id'), COALESCE(MAX(id), 1)) FROM %s",
+			tbl, tbl,
+		)
+		if _, err := db.Exec(q); err != nil {
+			logger.Log.WithError(err).Debugf("Could not reset sequence for %s", tbl)
+		}
+	}
+}
+
+func ApplyBackupToDB(ctx context.Context, db *sql.DB, payload BackupPayload) error {
+	if db == nil {
+		return fmt.Errorf("ApplyBackupToDB: db is required")
+	}
+	insertOrder, zoneLinks := planRestore(&payload)
 
 	// SQLite: foreign key checks off for the whole load, on one pinned
 	// connection, since SQLite ignores the pragma inside a transaction.
@@ -640,6 +722,7 @@ func ApplyBackupToDB(ctx context.Context, db *sql.DB, payload BackupPayload) err
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
+	defer tx.Rollback()
 
 	if model.IsPostgres() {
 		if _, err := tx.Exec("SET CONSTRAINTS ALL DEFERRED"); err != nil {
@@ -647,39 +730,21 @@ func ApplyBackupToDB(ctx context.Context, db *sql.DB, payload BackupPayload) err
 		}
 	}
 
-	for _, tbl := range tablesToTruncate(truncateOrder, insertOrder) {
-		var stmt string
-		if model.IsPostgres() {
-			stmt = fmt.Sprintf("TRUNCATE TABLE %s CASCADE", tbl)
-		} else {
-			stmt = fmt.Sprintf("DELETE FROM %s", tbl)
-		}
-		if _, err := tx.Exec(stmt); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("truncate %s: %w", tbl, err)
-		}
+	if err := truncateRestoreTables(tx, insertOrder); err != nil {
+		return err
 	}
 
 	resumeRollingAvg, err := pauseRollingAvgTrigger(tx)
 	if err != nil {
-		tx.Rollback()
 		return err
 	}
-	for _, tbl := range insertOrder {
-		if len(tbl.rows) == 0 {
-			continue
-		}
-		if err := insertRows(tx, tbl.name, tbl.rows); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("insert into %s: %w", tbl.name, err)
-		}
+	if err := restoreTablesTx(ctx, tx, nil, insertOrder); err != nil {
+		return err
 	}
 	if err := resumeRollingAvg(); err != nil {
-		tx.Rollback()
 		return err
 	}
 	if err := restoreZoneVPDLinks(tx, zoneLinks); err != nil {
-		tx.Rollback()
 		return err
 	}
 
@@ -687,25 +752,6 @@ func ApplyBackupToDB(ctx context.Context, db *sql.DB, payload BackupPayload) err
 		return fmt.Errorf("commit: %w", err)
 	}
 
-	// Reset Postgres sequences so subsequent inserts don't collide with
-	// imported ids. Mirrors the production runRestore behavior.
-	if model.IsPostgres() {
-		seqTables := []string{
-			"settings", "api_keys", "zones", "breeder", "sensors", "sensor_data",
-			"strain", "strain_lineage", "plant_status", "plant",
-			"plant_status_log", "metric", "plant_measurements",
-			"activity", "activity_metric", "plant_activity", "plant_images", "streams",
-			"smoke_report_criterion", "smoke_report", "smoke_report_score",
-		}
-		for _, tbl := range seqTables {
-			q := fmt.Sprintf(
-				"SELECT setval(pg_get_serial_sequence('%s', 'id'), COALESCE(MAX(id), 1)) FROM %s",
-				tbl, tbl,
-			)
-			if _, err := db.Exec(q); err != nil {
-				logger.Log.WithError(err).Debugf("Could not reset sequence for %s", tbl)
-			}
-		}
-	}
+	resetRestoreSequences(db)
 	return nil
 }
