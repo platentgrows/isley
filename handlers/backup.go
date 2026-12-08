@@ -2,10 +2,10 @@ package handlers
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -199,16 +199,6 @@ func GetRestoreStatus(c *gin.Context) {
 func runBackup(svc *BackupService, includeImages bool, sensorDays int) (string, error) {
 	fieldLogger := logger.Log.WithField("handler", "runBackup")
 
-	archive, manifest, err := BuildBackupArchive(svc.DB(), BuildArchiveOptions{
-		IncludeImages: includeImages,
-		SensorDays:    sensorDays,
-		Version:       svc.Version(),
-		UploadsDir:    "uploads",
-	})
-	if err != nil {
-		return "", err
-	}
-
 	backupsDir := svc.BackupDir()
 	if err := os.MkdirAll(backupsDir, os.ModePerm); err != nil {
 		return "", fmt.Errorf("create backups dir: %w", err)
@@ -227,12 +217,33 @@ func runBackup(svc *BackupService, includeImages bool, sensorDays int) (string, 
 	filename := fmt.Sprintf("isley-backup-%s-%s.zip", tag, ts)
 	destPath := filepath.Join(backupsDir, filename)
 
-	if err := os.WriteFile(destPath, archive, 0644); err != nil {
-		return "", fmt.Errorf("write %s: %w", destPath, err)
+	f, err := os.Create(destPath)
+	if err != nil {
+		return "", fmt.Errorf("create %s: %w", destPath, err)
+	}
+	manifest, err := WriteBackupArchive(svc.DB(), BuildArchiveOptions{
+		IncludeImages: includeImages,
+		SensorDays:    sensorDays,
+		Version:       svc.Version(),
+		UploadsDir:    "uploads",
+	}, f)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(destPath)
+		return "", err
 	}
 
+	var size int64
+	if info, statErr := os.Stat(destPath); statErr == nil {
+		size = info.Size()
+	}
 	fieldLogger.Infof("Backup saved: %s (%d bytes, %d tables, %d files)",
-		filename, len(archive), manifest.Tables, manifest.Files)
+		filename, size, manifest.Tables, manifest.Files)
 	return filename, nil
 }
 
@@ -419,6 +430,47 @@ func DownloadSQLiteDB(c *gin.Context) {
 	c.File(snapshot)
 }
 
+var errUploadTooLarge = errors.New("upload exceeds maximum size")
+
+// copyUploadToTemp streams r into a temp file under dir and returns its
+// path. The caller removes it. Streams longer than limit are rejected.
+func copyUploadToTemp(r io.Reader, limit int64, dir string) (string, error) {
+	f, err := os.CreateTemp(dir, "isley-upload-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+
+	n, copyErr := io.Copy(f, io.LimitReader(r, limit+1))
+	if closeErr := f.Close(); copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		os.Remove(path)
+		return "", copyErr
+	}
+	if n > limit {
+		os.Remove(path)
+		return "", errUploadTooLarge
+	}
+	return path, nil
+}
+
+// hasSQLiteHeader reports whether path starts with SQLite's magic bytes.
+func hasSQLiteHeader(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	var header [16]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return false, nil
+	}
+	return string(header[:]) == "SQLite format 3\x00", nil
+}
+
 // UploadSQLiteDB accepts a raw .db file upload, pauses watchers, replaces
 // the current SQLite database file, and triggers a reload. This is the
 // fastest way to clone a SQLite instance since it avoids row-by-row import.
@@ -454,23 +506,28 @@ func UploadSQLiteDB(c *gin.Context) {
 		return
 	}
 
-	body, err := io.ReadAll(file)
+	uploadPath, err := copyUploadToTemp(file, maxBackupSize, svc.DataDir())
 	if err != nil {
 		fieldLogger.WithError(err).Error("Failed to read uploaded file")
 		svc.AbortRestore()
+		if errors.Is(err, errUploadTooLarge) {
+			apiBadRequest(c, "api_backup_file_too_large")
+			return
+		}
 		apiInternalError(c, "api_database_error")
 		return
 	}
 
-	// Basic SQLite file validation — check the magic header bytes
-	if len(body) < 16 || string(body[:16]) != "SQLite format 3\x00" {
-		fieldLogger.Error("Uploaded file is not a valid SQLite database")
+	// Basic SQLite file validation — check the magic header bytes.
+	if ok, err := hasSQLiteHeader(uploadPath); err != nil || !ok {
+		os.Remove(uploadPath)
+		fieldLogger.WithError(err).Error("Uploaded file is not a valid SQLite database")
 		svc.AbortRestore()
 		apiBadRequest(c, "api_invalid_backup_file")
 		return
 	}
 
-	go runSQLiteFileRestore(svc, body, ConfigStoreFromContext(c))
+	go runSQLiteFileRestore(svc, uploadPath, ConfigStoreFromContext(c))
 
 	c.JSON(http.StatusAccepted, gin.H{"message": T(c, "api_restore_started")})
 }
@@ -478,14 +535,14 @@ func UploadSQLiteDB(c *gin.Context) {
 // replaceSQLiteFile writes data to dbFile via dbFile.tmp, syncs it, and
 // renames it into place. Any failure leaves the old database intact; the
 // stale WAL and SHM are only removed once the new file is ready.
-func replaceSQLiteFile(dbFile string, data []byte) error {
+func replaceSQLiteFile(dbFile string, src io.Reader) error {
 	tmp := dbFile + ".tmp"
 
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		return err
 	}
-	_, writeErr := f.Write(data)
+	_, writeErr := io.Copy(f, src)
 	if writeErr == nil {
 		writeErr = f.Sync()
 	}
@@ -507,8 +564,9 @@ func replaceSQLiteFile(dbFile string, data []byte) error {
 }
 
 // runSQLiteFileRestore replaces the current SQLite file with the uploaded one.
-func runSQLiteFileRestore(svc *BackupService, data []byte, store *config.Store) {
+func runSQLiteFileRestore(svc *BackupService, uploadPath string, store *config.Store) {
 	fieldLogger := logger.Log.WithField("handler", "runSQLiteFileRestore")
+	defer os.Remove(uploadPath)
 
 	var runErr error
 	defer func() {
@@ -539,7 +597,16 @@ func runSQLiteFileRestore(svc *BackupService, data []byte, store *config.Store) 
 
 	// Write the new database file beside the live one and rename it into
 	// place, so a failed or interrupted write leaves the old database.
-	if err := replaceSQLiteFile(dbFile, data); err != nil {
+	src, err := os.Open(uploadPath)
+	if err != nil {
+		fieldLogger.WithError(err).Error("Failed to open uploaded database")
+		runErr = restoreFailed("backup_err_write_db", "")
+		model.InitDB()
+		return
+	}
+	err = replaceSQLiteFile(dbFile, src)
+	src.Close()
+	if err != nil {
 		fieldLogger.WithError(err).Error("Failed to write new database file")
 		runErr = restoreFailed("backup_err_write_db", "")
 		// The old file is still there; reopen it.
@@ -609,50 +676,23 @@ func ImportBackup(c *gin.Context) {
 		return
 	}
 
-	body, err := io.ReadAll(file)
+	uploadPath, err := copyUploadToTemp(file, maxBackupSize, svc.DataDir())
 	if err != nil {
 		fieldLogger.WithError(err).Error("Failed to read uploaded file")
 		svc.AbortRestore()
+		if errors.Is(err, errUploadTooLarge) {
+			apiBadRequest(c, "api_backup_file_too_large")
+			return
+		}
 		apiInternalError(c, "api_database_error")
 		return
 	}
 
-	zr, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
-	if err != nil {
-		fieldLogger.WithError(err).Error("Uploaded file is not a valid zip")
-		svc.AbortRestore()
-		apiBadRequest(c, "api_invalid_backup_file")
-		return
-	}
-
 	// ---- locate and parse backup.json ------------------------------------
-	var payload BackupPayload
-	foundJSON := false
-	for _, zf := range zr.File {
-		if zf.Name == "backup.json" {
-			rc, err := zf.Open()
-			if err != nil {
-				fieldLogger.WithError(err).Error("Failed to open backup.json in zip")
-				svc.AbortRestore()
-				apiInternalError(c, "api_database_error")
-				return
-			}
-			dec := json.NewDecoder(rc)
-			dec.UseNumber() // preserve int vs float fidelity
-			if err := dec.Decode(&payload); err != nil {
-				rc.Close()
-				fieldLogger.WithError(err).Error("Failed to decode backup.json")
-				svc.AbortRestore()
-				apiBadRequest(c, "api_invalid_backup_file")
-				return
-			}
-			rc.Close()
-			foundJSON = true
-			break
-		}
-	}
-	if !foundJSON {
-		fieldLogger.Error("backup.json not found in archive")
+	payload, err := parseBackupArchiveFile(uploadPath, maxBackupSize)
+	if err != nil {
+		os.Remove(uploadPath)
+		fieldLogger.WithError(err).Error("Uploaded file is not a valid backup")
 		svc.AbortRestore()
 		apiBadRequest(c, "api_invalid_backup_file")
 		return
@@ -673,20 +713,21 @@ func ImportBackup(c *gin.Context) {
 	}
 
 	// Launch the restore in a background goroutine and return 202.
-	// Capture maxBackupSize at the request site so the goroutine does not
-	// reach into the per-engine Store after the request returns. The Store
-	// itself is still passed so the post-restore reload populates the live
-	// engine's view of settings.
-	go runRestore(svc, payload, body, maxBackupSize, ConfigStoreFromContext(c), UploadDirFromContext(c))
+	// Capture request-scoped values before returning; the goroutine holds
+	// the temp upload and removes it when it finishes.
+	store := ConfigStoreFromContext(c)
+	uploadsDir := UploadDirFromContext(c)
+	go runRestore(svc, payload, uploadPath, maxBackupSize, store, uploadsDir)
 
 	c.JSON(http.StatusAccepted, gin.H{"message": T(c, "api_restore_started")})
 }
 
 // runRestore performs the actual database restore work in a background goroutine.
-func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBackupSize int64, store *config.Store, uploadsDir string) {
+func runRestore(svc *BackupService, payload BackupPayload, zipPath string, maxBackupSize int64, store *config.Store, uploadsDir string) {
 	if uploadsDir == "" {
 		uploadsDir = DefaultUploadDir
 	}
+	defer os.Remove(zipPath)
 	fieldLogger := logger.Log.WithField("handler", "runRestore")
 	upgradeLegacyPayload(&payload)
 
@@ -963,12 +1004,13 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 	// ---- extract upload files ---------------------------------------------
 	svc.UpdateRestoreProgress("extracting", "", 0, 0, 0, totalTablesWithData)
 
-	// Re-open the zip from the in-memory body (the original zr may be stale
-	// since we're in a different goroutine context, but we kept zipBody).
-	zr2, err := zip.NewReader(bytes.NewReader(zipBody), int64(len(zipBody)))
+	// Re-open the uploaded zip to extract its files.
+	zr2, err := zip.OpenReader(zipPath)
 	if err != nil {
 		fieldLogger.WithError(err).Warn("Could not re-open zip for file extraction")
 	} else {
+		defer zr2.Close()
+
 		hasUploads := false
 		for _, zf := range zr2.File {
 			if strings.HasPrefix(zf.Name, "uploads/") && !strings.HasSuffix(zf.Name, "/") {
@@ -978,7 +1020,7 @@ func runRestore(svc *BackupService, payload BackupPayload, zipBody []byte, maxBa
 		}
 
 		if hasUploads {
-			files, err := extractUploads(zr2, uploadsDir, maxBackupSize)
+			files, err := extractUploads(&zr2.Reader, uploadsDir, maxBackupSize)
 			if err != nil {
 				fieldLogger.WithError(err).Error("Restore aborted: existing uploads were kept")
 				runErr = err

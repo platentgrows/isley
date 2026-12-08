@@ -51,10 +51,21 @@ type BuildArchiveOptions struct {
 // status mutex, no backupsDir side effect, and it does not depend on
 // the model.GetDB() global (db is passed in).
 func BuildBackupArchive(db *sql.DB, opts BuildArchiveOptions) ([]byte, BackupManifest, error) {
-	fieldLogger := logger.Log.WithField("func", "BuildBackupArchive")
+	var buf bytes.Buffer
+	manifest, err := WriteBackupArchive(db, opts, &buf)
+	if err != nil {
+		return nil, BackupManifest{}, err
+	}
+	return buf.Bytes(), manifest, nil
+}
+
+// WriteBackupArchive streams the archive to w instead of building it in
+// memory. Production passes the destination file.
+func WriteBackupArchive(db *sql.DB, opts BuildArchiveOptions, w io.Writer) (BackupManifest, error) {
+	fieldLogger := logger.Log.WithField("func", "WriteBackupArchive")
 
 	if db == nil {
-		return nil, BackupManifest{}, fmt.Errorf("BuildBackupArchive: db is required")
+		return BackupManifest{}, fmt.Errorf("WriteBackupArchive: db is required")
 	}
 
 	now := opts.Now
@@ -104,7 +115,7 @@ func BuildBackupArchive(db *sql.DB, opts BuildArchiveOptions) ([]byte, BackupMan
 	for _, tq := range tableQueries {
 		rows, err := dumpTable(db, tq.name)
 		if err != nil {
-			return nil, BackupManifest{}, fmt.Errorf("dump %s: %w", tq.name, err)
+			return BackupManifest{}, fmt.Errorf("dump %s: %w", tq.name, err)
 		}
 		*tq.dest = rows
 		if len(rows) > 0 {
@@ -121,7 +132,7 @@ func BuildBackupArchive(db *sql.DB, opts BuildArchiveOptions) ([]byte, BackupMan
 			sensorRows, err = dumpTableFiltered(db, "sensor_data", now.AddDate(0, 0, -opts.SensorDays))
 		}
 		if err != nil {
-			return nil, BackupManifest{}, fmt.Errorf("dump sensor_data: %w", err)
+			return BackupManifest{}, fmt.Errorf("dump sensor_data: %w", err)
 		}
 		payload.SensorData = sensorRows
 		if len(sensorRows) > 0 {
@@ -132,7 +143,7 @@ func BuildBackupArchive(db *sql.DB, opts BuildArchiveOptions) ([]byte, BackupMan
 		// already pruned from sensor_data.
 		hourly, err := dumpTable(db, "sensor_data_hourly")
 		if err != nil {
-			return nil, BackupManifest{}, fmt.Errorf("dump sensor_data_hourly: %w", err)
+			return BackupManifest{}, fmt.Errorf("dump sensor_data_hourly: %w", err)
 		}
 		payload.SensorDataHourly = hourly
 		if len(hourly) > 0 {
@@ -160,20 +171,16 @@ func BuildBackupArchive(db *sql.DB, opts BuildArchiveOptions) ([]byte, BackupMan
 		SensorDays:    opts.SensorDays,
 	}
 
-	jsonData, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return nil, BackupManifest{}, fmt.Errorf("marshal JSON: %w", err)
-	}
-
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+	zw := zip.NewWriter(w)
 
 	jw, err := zw.Create("backup.json")
 	if err != nil {
-		return nil, BackupManifest{}, fmt.Errorf("create backup.json: %w", err)
+		return BackupManifest{}, fmt.Errorf("create backup.json: %w", err)
 	}
-	if _, err := jw.Write(jsonData); err != nil {
-		return nil, BackupManifest{}, fmt.Errorf("write backup.json: %w", err)
+	enc := json.NewEncoder(jw)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(payload); err != nil {
+		return BackupManifest{}, fmt.Errorf("write backup.json: %w", err)
 	}
 
 	if opts.IncludeImages {
@@ -194,23 +201,24 @@ func BuildBackupArchive(db *sql.DB, opts BuildArchiveOptions) ([]byte, BackupMan
 			return err
 		})
 		if err != nil {
-			return nil, BackupManifest{}, fmt.Errorf("add uploads: %w", err)
+			return BackupManifest{}, fmt.Errorf("add uploads: %w", err)
 		}
 	}
 
 	if err := zw.Close(); err != nil {
-		return nil, BackupManifest{}, fmt.Errorf("finalize zip: %w", err)
+		return BackupManifest{}, fmt.Errorf("finalize zip: %w", err)
 	}
 
-	fieldLogger.Infof("Built backup archive: %d bytes, %d tables, %d files", buf.Len(), tableCount, fileCount)
-	return buf.Bytes(), payload.Manifest, nil
+	fieldLogger.Infof("Built backup archive: %d tables, %d files", tableCount, fileCount)
+	return payload.Manifest, nil
 }
 
 // ParseBackupArchive reads a zip archive produced by BuildBackupArchive
 // and returns the parsed BackupPayload. Returns a wrapped error if the
 // bytes are not a valid zip, lack a backup.json entry, or contain
-// malformed JSON.
-func ParseBackupArchive(archive []byte) (BackupPayload, error) {
+// malformed JSON. maxBytes, when positive, caps the decompressed
+// backup.json; callers parsing an archive already in memory may omit it.
+func ParseBackupArchive(archive []byte, maxBytes ...int64) (BackupPayload, error) {
 	if len(archive) == 0 {
 		return BackupPayload{}, fmt.Errorf("ParseBackupArchive: archive is empty")
 	}
@@ -220,21 +228,50 @@ func ParseBackupArchive(archive []byte) (BackupPayload, error) {
 		return BackupPayload{}, fmt.Errorf("not a valid zip: %w", err)
 	}
 
+	var limit int64
+	if len(maxBytes) > 0 {
+		limit = maxBytes[0]
+	}
+	return parseBackupArchive(zr, limit)
+}
+
+// parseBackupArchiveFile parses backup.json straight from a zip on disk,
+// so restore never holds the whole upload in memory.
+func parseBackupArchiveFile(path string, maxBytes int64) (BackupPayload, error) {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return BackupPayload{}, fmt.Errorf("not a valid zip: %w", err)
+	}
+	defer zr.Close()
+	return parseBackupArchive(&zr.Reader, maxBytes)
+}
+
+func parseBackupArchive(zr *zip.Reader, maxBytes int64) (BackupPayload, error) {
 	for _, zf := range zr.File {
 		if zf.Name != "backup.json" {
 			continue
+		}
+		// Reject a declared oversized entry before inflating anything.
+		if maxBytes > 0 && int64(zf.UncompressedSize64) > maxBytes {
+			return BackupPayload{}, fmt.Errorf("backup.json exceeds %d bytes", maxBytes)
 		}
 		rc, err := zf.Open()
 		if err != nil {
 			return BackupPayload{}, fmt.Errorf("open backup.json: %w", err)
 		}
-		defer rc.Close()
 
+		var r io.Reader = rc
+		if maxBytes > 0 {
+			// The extra byte lets a spoofed header still hit the cap.
+			r = io.LimitReader(rc, maxBytes+1)
+		}
 		var payload BackupPayload
-		dec := json.NewDecoder(rc)
+		dec := json.NewDecoder(r)
 		dec.UseNumber() // preserve int vs float fidelity
-		if err := dec.Decode(&payload); err != nil {
-			return BackupPayload{}, fmt.Errorf("decode backup.json: %w", err)
+		decodeErr := dec.Decode(&payload)
+		rc.Close()
+		if decodeErr != nil {
+			return BackupPayload{}, fmt.Errorf("decode backup.json: %w", decodeErr)
 		}
 		return payload, nil
 	}

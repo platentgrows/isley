@@ -551,6 +551,49 @@ func TestBackupHTTP_ImportBackup_FailureRollsBackEverything(t *testing.T) {
 	assert.Equal(t, "original", value, "a failed restore must leave the old database untouched")
 }
 
+// TestBackupHTTP_ImportBackup_StreamsArchiveAndRestores walks a normal
+// restore end-to-end now that the upload is staged on disk.
+func TestBackupHTTP_ImportBackup_StreamsArchiveAndRestores(t *testing.T) {
+	t.Parallel()
+
+	db := testutil.NewTestDB(t)
+	server := testutil.NewTestServer(t, db, testutil.WithDataDir(t.TempDir()))
+
+	const apiKey = "import-stream-key"
+	testutil.SeedAPIKey(t, db, apiKey)
+
+	payload := handlers.BackupPayload{
+		Manifest: handlers.BackupManifest{Version: "test", Driver: "sqlite", Tables: 1},
+		Settings: []map[string]interface{}{{"id": 1, "name": "canary", "value": "restored"}},
+	}
+	jsonData, err := json.Marshal(payload)
+	require.NoError(t, err)
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	w, err := zw.Create("backup.json")
+	require.NoError(t, err)
+	_, err = w.Write(jsonData)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	body, ct := testutil.MultipartBody(t, "backup", "good.zip", zipBuf.Bytes())
+	c := server.NewClient(t)
+	resp, err := c.Do(testutil.APIReq(t, http.MethodPost, c.BaseURL+"/settings/backup/restore", apiKey, body, ct))
+	require.NoError(t, err)
+	defer testutil.DrainAndClose(resp)
+	require.Equal(t, http.StatusAccepted, resp.StatusCode)
+
+	waitForRestoreComplete(t, server.BackupService, 5*time.Second)
+	status := server.BackupService.RestoreSnapshot()
+	require.Empty(t, status.Error)
+	assert.Equal(t, "complete", status.Phase)
+
+	var value string
+	require.NoError(t, db.QueryRow(`SELECT value FROM settings WHERE name = 'canary'`).Scan(&value))
+	assert.Equal(t, "restored", value)
+}
+
 // ---------------------------------------------------------------------------
 // GetRestoreStatus
 // ---------------------------------------------------------------------------

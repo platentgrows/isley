@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,7 +19,7 @@ func TestReplaceSQLiteFile_ReplacesAndDropsStaleWAL(t *testing.T) {
 	require.NoError(t, os.WriteFile(dbFile+"-wal", []byte("stale"), 0o644))
 	require.NoError(t, os.WriteFile(dbFile+"-shm", []byte("stale"), 0o644))
 
-	require.NoError(t, replaceSQLiteFile(dbFile, []byte("new")))
+	require.NoError(t, replaceSQLiteFile(dbFile, bytes.NewReader([]byte("new"))))
 
 	got, err := os.ReadFile(dbFile)
 	require.NoError(t, err)
@@ -38,7 +39,7 @@ func TestReplaceSQLiteFile_FailedWriteKeepsOldDatabase(t *testing.T) {
 	// Make the temp path unusable so the write fails before the rename.
 	require.NoError(t, os.Mkdir(dbFile+".tmp", 0o755))
 
-	require.Error(t, replaceSQLiteFile(dbFile, []byte("new")))
+	require.Error(t, replaceSQLiteFile(dbFile, bytes.NewReader([]byte("new"))))
 
 	got, err := os.ReadFile(dbFile)
 	require.NoError(t, err)
