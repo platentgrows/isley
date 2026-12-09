@@ -911,6 +911,7 @@ backup_err_truncate: "Impossible de vider une table"
 backup_err_insert: "Impossible de restaurer une table"
 backup_err_commit: "Impossible d'enregistrer les données de référence"
 backup_err_bulk_insert: "Impossible de restaurer les lignes d'une table"
+backup_err_extract: "Impossible de restaurer les fichiers téléchargés"
 
 # Themes
 theme_menu: "Thème"

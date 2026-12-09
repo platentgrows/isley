@@ -871,6 +871,7 @@ backup_err_truncate: "Failed to empty a table"
 backup_err_insert: "Failed to restore a table"
 backup_err_commit: "Failed to save the reference data"
 backup_err_bulk_insert: "Failed to restore a table's rows"
+backup_err_extract: "Failed to restore uploaded files"
 
 # Themes
 theme_menu: "Theme"

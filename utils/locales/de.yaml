@@ -913,6 +913,7 @@ backup_err_truncate: "Eine Tabelle konnte nicht geleert werden"
 backup_err_insert: "Eine Tabelle konnte nicht wiederhergestellt werden"
 backup_err_commit: "Die Referenzdaten konnten nicht gespeichert werden"
 backup_err_bulk_insert: "Die Zeilen einer Tabelle konnten nicht wiederhergestellt werden"
+backup_err_extract: "Die hochgeladenen Dateien konnten nicht wiederhergestellt werden"
 
 # Themes
 theme_menu: "Design"

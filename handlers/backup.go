@@ -134,6 +134,7 @@ var restoreMessages = map[string]string{
 	"backup_err_insert":        "Failed to restore a table",
 	"backup_err_commit":        "Failed to commit reference data",
 	"backup_err_bulk_insert":   "Failed to restore a table's rows",
+	"backup_err_extract":       "Failed to restore uploaded files",
 }
 
 func restoreFailed(key, detail string) error {
@@ -554,12 +555,12 @@ func replaceSQLiteFile(dbFile string, src io.Reader) error {
 		return writeErr
 	}
 
-	os.Remove(dbFile + "-wal")
-	os.Remove(dbFile + "-shm")
 	if err := os.Rename(tmp, dbFile); err != nil {
 		os.Remove(tmp)
 		return err
 	}
+	os.Remove(dbFile + "-wal")
+	os.Remove(dbFile + "-shm")
 	return nil
 }
 
@@ -919,7 +920,7 @@ func runRestore(svc *BackupService, payload BackupPayload, zipPath string, maxBa
 			files, err := extractUploads(&zr2.Reader, uploadsDir, maxBackupSize)
 			if err != nil {
 				fieldLogger.WithError(err).Error("Restore aborted: existing uploads were kept")
-				runErr = err
+				runErr = restoreFailed("backup_err_extract", err.Error())
 				return
 			}
 			filesRestored = files
@@ -945,6 +946,7 @@ func runRestore(svc *BackupService, payload BackupPayload, zipPath string, maxBa
 // and swaps it in only after the whole extraction succeeded, so a rejected
 // or interrupted archive leaves the current photos in place.
 func extractUploads(zr *zip.Reader, uploadsDir string, limit int64) (int, error) {
+	fieldLogger := logger.Log.WithField("func", "extractUploads")
 	staging := uploadsDir + ".tmp"
 	if err := os.RemoveAll(staging); err != nil {
 		return 0, err
@@ -1017,7 +1019,9 @@ func extractUploads(zr *zip.Reader, uploadsDir string, limit int64) (int, error)
 		os.Rename(old, uploadsDir) // put the old tree back
 		return 0, err
 	}
-	os.RemoveAll(old)
+	if err := os.RemoveAll(old); err != nil {
+		fieldLogger.WithError(err).Warnf("Could not remove old uploads tree %s", old)
+	}
 	swapped = true
 	return files, nil
 }

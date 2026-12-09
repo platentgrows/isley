@@ -911,6 +911,7 @@ backup_err_truncate: "No se pudo vaciar una tabla"
 backup_err_insert: "No se pudo restaurar una tabla"
 backup_err_commit: "No se pudieron guardar los datos de referencia"
 backup_err_bulk_insert: "No se pudieron restaurar las filas de una tabla"
+backup_err_extract: "No se pudieron restaurar los archivos subidos"
 
 # Themes
 theme_menu: "Tema"
